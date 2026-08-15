@@ -1,0 +1,23 @@
+{
+  "name": "nostos-native-cli",
+  "version": "4.5.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "build:swift": "sh macos/build-app.sh",
+    "cli": "npm run build --silent && node dist/src/cli.js",
+    "install-host": "npm run build --silent && node dist/src/install-native-host.js",
+    "swift": "sh macos/run-app.sh",
+    "test:swift": "sh macos/test.sh",
+    "test:node": "npm run build --silent && node --test dist/test/*.test.js test/*.test.mjs",
+    "test": "npm run test:node && npm run test:swift"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "typescript": "^5.9.0"
+  }
+}

@@ -1,0 +1,273 @@
+# Nostos
+
+Nostos brings Command+Tab style switching to Google Chrome on macOS. Hold
+Control, press Tab, and pick from your most recently used tabs with previews,
+titles, and favicons.
+
+It works on every tab, including `chrome://` pages and the Chrome Web Store,
+because it never injects code into web pages.
+
+## How it works
+
+```
+             quick Control+Tab
+Current tab ───────────────────→ previous tab
+     │
+     │ hold Control after Tab
+     ▼
+┌─────────────────────────────────────┐
+│          Tab switcher mode          │
+│                                     │
+│   Gmail   GitHub   Docs   ChatGPT   │
+│             ▲                       │
+│          selected                   │
+│                                     │
+│ Keyboard                            │
+│   Tab / →       next tab            │
+│   ⇧Tab / ←      previous tab        │
+│                                     │
+│ Pointer                             │
+│   move cursor    highlight tab      │
+│   click a card   activate that tab  │
+└─────────────────────────────────────┘
+     │                    │
+     │ release Control    │ click a card
+     ▼                    ▼
+Selected tab           Clicked tab
+```
+
+Nostos is two parts that ship in one download: a menu-bar app that owns the
+keyboard and draws the switcher, and a Chrome extension that tracks tab order
+and activates the tab you choose.
+
+## Install
+
+1. Download the latest `Nostos.app` from [Releases](../../releases), unzip it,
+   and move it to your Applications folder.
+2. Open Nostos. The app is ad-hoc signed rather than notarized, so macOS blocks
+   the first launch. Open **System Settings > Privacy & Security**, find the
+   notice about Nostos, and click **Open Anyway**. If macOS calls the app
+   damaged instead, clear the download flag and reopen it:
+
+   ```sh
+   xattr -dr com.apple.quarantine /Applications/Nostos.app
+   ```
+
+3. Grant **Accessibility** access when macOS asks. Nostos needs it to observe
+   and suppress Chrome's own Control+Tab handling. The **Grant Accessibility
+   Access...** menu item reopens the right System Settings page.
+4. Choose **Install Chrome Extension...** from the Nostos menu-bar menu. Nostos
+   installs its bundled extension and native messaging host, opens
+   `chrome://extensions`, reveals the extension folder in Finder, and copies its
+   path to the clipboard.
+5. In Chrome, turn on **Developer mode**, click **Load unpacked**, and choose
+   the revealed folder. The extension asks for host access, which is what lets
+   it capture previews of the visible tab.
+
+The menu-bar menu shows **Chrome connected** once the extension is running, and
+from then on Chrome starts Nostos whenever it needs the switcher.
+
+## Updating
+
+1. Quit Nostos, replace `Nostos.app` with the new download, and open it. Because
+   each build is ad-hoc signed, macOS may ask for Accessibility access again.
+2. Choose **Install Chrome Extension...** again to refresh the extension files,
+   then press the reload button on the Nostos card on `chrome://extensions`.
+
+The extension folder never moves, so you only have to load it unpacked once.
+
+## Using the switcher
+
+Nostos only captures keys while Chrome is frontmost.
+
+| Keys | Action |
+| --- | --- |
+| Control+Tab, released quickly | Jump straight back to the previous tab |
+| Control held after Tab | Show the switcher |
+| Tab or Right, Control held | Select the next tab |
+| Shift+Tab or Left, Control held | Select the previous tab |
+| Release Control | Activate the selected tab |
+
+The switcher appears about 0.2 seconds after you press Tab, or immediately if
+you press Tab again before then, so quick flips never flash a popup. Moving the
+pointer over a card selects it, and clicking a card activates it right away.
+
+The popup is a non-activating panel, so Chrome stays frontmost throughout.
+Cards sit centered in one row when they fit and are balanced across extra rows
+when they overflow. Tab order, titles, screenshots, and favicons are frozen
+while the popup is open, so only your selection moves during an interaction;
+incoming updates are applied the next time you open it.
+
+## Menu-bar menu
+
+- The first line reports **Chrome connected** or **Waiting for Chrome**.
+- **Install Chrome Extension...** reinstalls the bundled extension and host.
+- **Grant Accessibility Access...** opens the matching System Settings page.
+- **Maximum Tabs** picks how many recent tabs appear: 5, 10, 15, or 20. New
+  installs start at 5 and your choice is remembered.
+- **Quit Nostos** also stops Chrome from relaunching it until you open Nostos
+  yourself again.
+
+## Previews and privacy
+
+Each card shows the most recent screenshot taken while that tab was visible.
+Chrome does not expose screenshots of inactive tabs without intrusive debugger
+access, so tabs you have not visited since installing show a blank surface
+until their first activation.
+
+Previews are kept in memory only, limited to the 20 most recent tabs, and are
+never written to disk. Capture waits until a tab has stayed active for 750 ms,
+so rapid Control+Tab runs stay on the lightweight switching path.
+
+## Troubleshooting
+
+- **Waiting for Chrome**: Chrome has not started the extension. Open Chrome and
+  confirm the extension is enabled on `chrome://extensions`.
+- **Chrome paused the extension after an update**: Chrome holds extensions that
+  ask for new permissions. Approve it on `chrome://extensions`.
+- **Control+Tab still uses Chrome's own tab order**: Accessibility access is
+  missing or stale. Remove **Nostos** under **System Settings > Privacy &
+  Security > Accessibility**, add it again, then reopen Nostos.
+- **Nothing happens after moving or updating the app**: open Nostos once from
+  its new location so it re-registers its native messaging host.
+- **A Karabiner rule swallows the shortcut**: remove any Chrome-specific
+  tab-switching complex modification left over from older extensions.
+  Device-specific Command and Option swaps can stay.
+
+## Development
+
+Requirements beyond macOS and Chrome: Node.js 20 or newer, and Swift 5.10 or
+newer from the Xcode Command Line Tools.
+
+```sh
+npm install           # Node tooling for the CLI and tests
+npm run build:swift   # writes dist/Nostos.app
+npm run swift         # launches dist/Nostos.app, building it first if missing
+npm test              # Node and Swift test suites
+```
+
+`npm run swift` launches the existing bundle instead of rebuilding, so macOS
+keeps its Accessibility grant. Local builds are ad-hoc signed, so after each
+`npm run build:swift` you have to remove and re-add **Nostos** under
+**System Settings > Privacy & Security > Accessibility**. Set
+`NOSTOS_CODESIGN_IDENTITY` while building if you have a signing identity and
+want a stable one.
+
+To run the extension straight from this repository, load the repository folder
+with **Load unpacked**, then register the Node development host:
+
+```sh
+npm run install-host
+```
+
+The installer finds the extension ID for this repository in Chrome's profiles.
+If Chrome has not recorded it yet, pass the ID shown on `chrome://extensions`:
+
+```sh
+npm run install-host -- <extension-id>
+```
+
+Reload the extension once after registering a development host.
+
+### Terminal switcher
+
+The repository also ships a terminal switcher, which needs the Node development
+host above because the bundled Swift host only serves the menu-bar app:
+
+```sh
+npm run cli
+```
+
+The current Chrome tab is marked with `*`, and the selection starts on the
+previously used tab.
+
+| Keys | Action |
+| --- | --- |
+| Up or `k` | Select previous tab |
+| Down or `j` | Select next tab |
+| Right or Space | Activate selected tab |
+| `q` or Ctrl+C | Quit |
+
+The Chrome-launched native messaging process and the interactive CLI are two
+modes of the same TypeScript app. They talk over `~/.nostos-switcher.sock`,
+which leaves the CLI's stdin free for key presses. If the CLI is not running,
+the native process holds the latest snapshot and delivers it when the CLI
+starts. The CLI and the menu-bar app can run at the same time.
+
+### Architecture
+
+Three processes run independently:
+
+1. The Chrome extension publishes complete most-recently-used snapshots and
+   activates tabs.
+2. A native messaging host bridges Chrome to local Unix sockets. The shipped
+   app uses a bundled Swift host; the repository also has a Node one for
+   development.
+3. The terminal CLI and the native Swift menu-bar app consume the same
+   protocol.
+
+The Node bridge connects to `~/.nostos-switcher.sock` for the CLI and
+`~/.nostos-switcher-swift.sock` for the menu-bar app, broadcasts snapshots to
+both, and accepts activation requests from either.
+
+### Message interface
+
+Chrome sends complete snapshots, ordered most recently used first:
+
+```json
+{
+  "type": "tabs-snapshot",
+  "generatedAt": 0,
+  "activeTabId": 123,
+  "tabs": [
+    {
+      "id": 123,
+      "windowId": 1,
+      "index": 0,
+      "active": true,
+      "pinned": false,
+      "title": "Example",
+      "url": "https://example.com",
+      "favIconUrl": "https://example.com/favicon.ico",
+      "lastAccessed": 0,
+      "previewCapturedAt": 0
+    }
+  ]
+}
+```
+
+`previewCapturedAt` is present only for tabs that already have a screenshot.
+
+Screenshot data is sent separately, and only when a preview changes:
+
+```json
+{
+  "type": "tab-preview",
+  "tabId": 123,
+  "capturedAt": 0,
+  "dataUrl": "data:image/jpeg;base64,..."
+}
+```
+
+Favicons are loaded through Chrome's favicon resource and sent once as decoded
+local image data:
+
+```json
+{
+  "type": "tab-favicon",
+  "tabId": 123,
+  "pageUrl": "https://example.com",
+  "dataUrl": "data:image/png;base64,..."
+}
+```
+
+Either switcher requests activation with:
+
+```json
+{ "type": "activate-tab", "tabId": 123 }
+```
+
+## License
+
+[MIT](LICENSE). Nostos began as a fork of
+[CLUT](https://github.com/harshayburadkar/clut-chrome-extension) ❤️.

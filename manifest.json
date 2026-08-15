@@ -1,0 +1,24 @@
+{
+  "manifest_version": 3,
+  "name": "Nostos: Recently Used Tabs",
+  "description": "Return to recently used Chrome tabs with the Nostos native app.",
+  "version": "4.5",
+  "short_name": "Nostos",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA1W4XKLWk1lf6BbgINPZ11ApaKbM+kG8nDF0vb8ghjY57i8mqKGvyD3hQ/XhqlmTmvzdvyxwJYViP18G/q0Vp2sdd35HE0XykRgW5S5X85dzRcNqDZzTl0AxDmyXBKOgXzpxgI12Qj23Y817ZeDyQKHvRzENCdwA31JiDOaOTKpE6i19B+/8ONiAzpuooRIwMFVLBnOF9f6hP94VRxrK8la2EhSGFybS3q3KS7W/JRXtqmCVvavFs2OZ90K3K2cbij/2zP5QyQ6pQIkd/ouqNAc298rFTTeREvZjtdjdW1YPbo6YYmxy5TVkANC4HEkg3A96AbJWE7XVtmW6GEtBn3wIDAQAB",
+  "permissions": [
+    "favicon",
+    "nativeMessaging",
+    "tabs"
+  ],
+  "host_permissions": [
+    "<all_urls>"
+  ],
+  "icons": {
+    "16": "icon16.png",
+    "48": "icon48.png",
+    "128": "icon128.png"
+  },
+  "background": {
+    "service_worker": "mainsw.js"
+  }
+}

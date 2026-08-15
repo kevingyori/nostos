@@ -1,0 +1,586 @@
+import AppKit
+import Darwin
+import Foundation
+
+private struct TestFailure: Error, CustomStringConvertible {
+    let description: String
+}
+
+private func expect(
+    _ condition: @autoclosure () -> Bool,
+    _ message: String
+) throws {
+    if !condition() {
+        throw TestFailure(description: message)
+    }
+}
+
+private func snapshot(
+    tabCount: Int,
+    activeTabId: Int
+) -> TabsSnapshot {
+    TabsSnapshot(
+        type: "tabs-snapshot",
+        generatedAt: 1,
+        activeTabId: activeTabId,
+        tabs: (1...tabCount).map {
+            tab(id: $0, active: $0 == activeTabId)
+        }
+    )
+}
+
+private func tab(id: Int, active: Bool = false) -> TabSummary {
+    TabSummary(
+        id: id,
+        windowId: 1,
+        index: id - 1,
+        active: active,
+        pinned: false,
+        title: "Tab \(id)",
+        url: "https://\(id).example.com",
+        favIconUrl: nil,
+        previewCapturedAt: nil,
+        lastAccessed: Double(100 - id)
+    )
+}
+
+private func imageDataUrl(width: Int, height: Int) throws -> String {
+    guard let context = CGContext(
+        data: nil,
+        width: width,
+        height: height,
+        bitsPerComponent: 8,
+        bytesPerRow: 0,
+        space: CGColorSpaceCreateDeviceRGB(),
+        bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+    ) else {
+        throw TestFailure(description: "Test image context must be created.")
+    }
+    context.setFillColor(
+        CGColor(red: 0.2, green: 0.4, blue: 0.8, alpha: 1)
+    )
+    context.fill(CGRect(x: 0, y: 0, width: width, height: height))
+    guard let image = context.makeImage(),
+          let data = NSBitmapImageRep(cgImage: image).representation(
+            using: .png,
+            properties: [:]
+          ) else {
+        throw TestFailure(description: "Test image must be encoded.")
+    }
+    return "data:image/png;base64,\(data.base64EncodedString())"
+}
+
+private func testUsesOnlyFiveTabsAndSelectsPrevious() throws {
+    var state = SwitcherState()
+    state.update(snapshot(tabCount: 12, activeTabId: 1))
+
+    try expect(
+        state.tabs.map(\.id) == Array(1...5),
+        "Switcher must keep exactly the five most recent tabs by default."
+    )
+    try expect(state.begin(), "Switcher should start with another tab present.")
+    try expect(
+        state.selectedTab?.id == 2,
+        "Initial selection must be the previous MRU tab."
+    )
+}
+
+private func testMaximumTabsCanChange() throws {
+    var state = SwitcherState(maximumTabs: 5)
+    let twelveTabs = snapshot(tabCount: 12, activeTabId: 1)
+    state.update(twelveTabs)
+    try expect(
+        state.tabs.map(\.id) == Array(1...5),
+        "Configured maximum must limit visible tabs."
+    )
+
+    state.setMaximumTabs(15, snapshot: twelveTabs)
+    try expect(
+        state.tabs.map(\.id) == Array(1...12),
+        "Increasing the maximum must immediately restore snapshot tabs."
+    )
+}
+
+private func testOverflowUsesCenteredBalancedRows() throws {
+    let layout = SwitcherLayout.calculate(
+        tabCount: 10,
+        availableWidth: 1_400
+    )
+
+    try expect(
+        layout.rowRanges == [0..<5, 5..<10],
+        "Ten overflowing cards must balance into two centered rows."
+    )
+    try expect(
+        layout.width == 1_154,
+        "Panel width must hug the widest centered row."
+    )
+}
+
+private func testNavigationWraps() throws {
+    var state = SwitcherState()
+    state.update(snapshot(tabCount: 3, activeTabId: 1))
+    try expect(state.begin(), "Switcher should start.")
+
+    state.move(by: -1)
+    try expect(state.selectedTab?.id == 1, "Backward should reach current tab.")
+    state.move(by: -1)
+    try expect(state.selectedTab?.id == 3, "Backward should wrap.")
+    state.move(by: 1)
+    try expect(state.selectedTab?.id == 1, "Forward should wrap.")
+}
+
+private func testPointerSelectionUsesKeyboardSelectionState() throws {
+    var state = SwitcherState()
+    state.update(snapshot(tabCount: 4, activeTabId: 1))
+    try expect(state.begin(), "Switcher should start.")
+
+    try expect(
+        state.select(tabId: 4),
+        "Hovering a different card must change selection."
+    )
+    try expect(
+        state.selectedTab?.id == 4,
+        "Hover selection must use the shared selected tab state."
+    )
+    try expect(
+        state.finish() == 4,
+        "Releasing Control must activate the hovered tab."
+    )
+}
+
+private func testRefreshKeepsSelection() throws {
+    var state = SwitcherState()
+    state.update(snapshot(tabCount: 3, activeTabId: 1))
+    try expect(state.begin(), "Switcher should start.")
+    state.move(by: 1)
+
+    state.update(
+        TabsSnapshot(
+            type: "tabs-snapshot",
+            generatedAt: 2,
+            activeTabId: 1,
+            tabs: [
+                tab(id: 1, active: true),
+                tab(id: 3),
+                tab(id: 2)
+            ]
+        )
+    )
+
+    try expect(
+        state.selectedTab?.id == 3,
+        "Snapshot refresh must preserve the selected tab."
+    )
+    try expect(
+        state.finish() == 3,
+        "Finishing must activate the selected tab."
+    )
+}
+
+private func testOpenSwitcherKeepsRenderedTabsStable() throws {
+    var state = SwitcherState()
+    let initialSnapshot = TabsSnapshot(
+        type: "tabs-snapshot",
+        generatedAt: 1,
+        activeTabId: 1,
+        tabs: [
+            tab(id: 1, active: true),
+            tab(id: 2),
+            tab(id: 3)
+        ]
+    )
+    state.update(initialSnapshot)
+    try expect(state.begin(), "Switcher should start.")
+    let renderedTabs = state.tabs
+
+    state.update(
+        TabsSnapshot(
+            type: "tabs-snapshot",
+            generatedAt: 2,
+            activeTabId: 2,
+            tabs: [
+                tab(id: 2, active: true),
+                tab(id: 1),
+                tab(id: 3)
+            ]
+        )
+    )
+
+    try expect(
+        state.tabs == renderedTabs,
+        "An open popup must not reorder or replace rendered tabs."
+    )
+    try expect(
+        state.activeTabId == 1,
+        "An open popup must retain its initial active-tab marker."
+    )
+}
+
+private func testPreviewFieldsDecode() throws {
+    let data = Data(
+        """
+        {
+          "id": 7,
+          "windowId": 1,
+          "index": 0,
+          "active": true,
+          "pinned": false,
+          "title": "Preview",
+          "url": "https://preview.example",
+          "favIconUrl": "https://preview.example/favicon.ico",
+          "previewCapturedAt": 42,
+          "lastAccessed": 41
+        }
+        """.utf8
+    )
+    let tab = try JSONDecoder().decode(TabSummary.self, from: data)
+
+    try expect(
+        tab.previewCapturedAt == 42,
+        "Swift must decode the preview cache identity."
+    )
+    let preview = try JSONDecoder().decode(
+        TabPreview.self,
+        from: Data(
+            """
+            {
+              "type": "tab-preview",
+              "tabId": 7,
+              "capturedAt": 42,
+              "dataUrl": "data:image/jpeg;base64,cHJldmlldw=="
+            }
+            """.utf8
+        )
+    )
+    try expect(
+        preview.tabId == 7 && preview.capturedAt == 42,
+        "Swift must decode one-time tab preview messages."
+    )
+    let favicon = try JSONDecoder().decode(
+        TabFavicon.self,
+        from: Data(
+            """
+            {
+              "type": "tab-favicon",
+              "tabId": 7,
+              "pageUrl": "https://preview.example",
+              "dataUrl": "data:image/png;base64,cHJldmlldw=="
+            }
+            """.utf8
+        )
+    )
+    try expect(
+        favicon.tabId == 7
+            && favicon.pageUrl == "https://preview.example",
+        "Swift must decode locally supplied favicon messages."
+    )
+}
+
+private func testPreviewStoreRetainsImageUntilReplacement() throws {
+    let firstImage = NSImage(size: NSSize(width: 1, height: 1))
+    let secondImage = NSImage(size: NSSize(width: 2, height: 2))
+    let store = PreviewImageStore()
+    let firstPreview = TabPreviewImage(
+        tabId: 1,
+        capturedAt: 1,
+        image: firstImage
+    )
+    store.update(preview: firstPreview)
+
+    var firstTab = tab(id: 1)
+    firstTab = TabSummary(
+        id: firstTab.id,
+        windowId: firstTab.windowId,
+        index: firstTab.index,
+        active: firstTab.active,
+        pinned: firstTab.pinned,
+        title: firstTab.title,
+        url: firstTab.url,
+        favIconUrl: firstTab.favIconUrl,
+        previewCapturedAt: 2,
+        lastAccessed: firstTab.lastAccessed
+    )
+    let updatingState = TabsSnapshot(
+        type: "tabs-snapshot",
+        generatedAt: 2,
+        activeTabId: 1,
+        tabs: [firstTab]
+    )
+    var state = SwitcherState()
+    state.update(updatingState)
+    store.update(state: state)
+    try expect(
+        store.image(for: firstTab) === firstImage,
+        "Old preview must remain visible until replacement decoding finishes."
+    )
+
+    store.update(
+        preview: TabPreviewImage(
+            tabId: 1,
+            capturedAt: 2,
+            image: secondImage
+        )
+    )
+    try expect(
+        store.image(for: firstTab) === secondImage,
+        "Decoded replacement must atomically replace the old preview."
+    )
+}
+
+private func testFaviconStoreMatchesCurrentPage() throws {
+    let image = NSImage(size: NSSize(width: 16, height: 16))
+    let store = FaviconImageStore()
+    let currentTab = tab(id: 1)
+    store.update(
+        favicon: TabFaviconImage(
+            tabId: 1,
+            pageUrl: currentTab.url,
+            image: image
+        )
+    )
+    try expect(
+        store.image(for: currentTab) === image,
+        "Loaded favicon must be available before popup rendering."
+    )
+
+    let navigatedTab = TabSummary(
+        id: currentTab.id,
+        windowId: currentTab.windowId,
+        index: currentTab.index,
+        active: currentTab.active,
+        pinned: currentTab.pinned,
+        title: currentTab.title,
+        url: "https://different.example",
+        favIconUrl: nil,
+        previewCapturedAt: nil,
+        lastAccessed: currentTab.lastAccessed
+    )
+    try expect(
+        store.image(for: navigatedTab) == nil,
+        "A favicon must not leak across tab navigation."
+    )
+}
+
+private func testBridgeRoundTrip() throws {
+    let socketPath = "/tmp/nostos-swift-test-\(getpid()).sock"
+    defer {
+        try? FileManager.default.removeItem(atPath: socketPath)
+    }
+
+    let bridge = TabBridge(socketPath: socketPath)
+    var receivedSnapshot: TabsSnapshot?
+    var receivedPreview: TabPreviewImage?
+    var receivedFavicon: TabFaviconImage?
+    bridge.onSnapshot = { snapshot in
+        receivedSnapshot = snapshot
+    }
+    bridge.onPreview = { preview in
+        receivedPreview = preview
+    }
+    bridge.onFavicon = { favicon in
+        receivedFavicon = favicon
+    }
+    try bridge.start()
+    defer { bridge.stop() }
+
+    let descriptor = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
+    try expect(descriptor >= 0, "Test client socket must open.")
+    defer { Darwin.close(descriptor) }
+
+    var address = sockaddr_un()
+    address.sun_len = UInt8(MemoryLayout<sockaddr_un>.size)
+    address.sun_family = sa_family_t(AF_UNIX)
+    let pathBytes = Array(socketPath.utf8CString)
+    withUnsafeMutableBytes(of: &address.sun_path) { destination in
+        pathBytes.withUnsafeBytes { source in
+            destination.copyBytes(from: source)
+        }
+    }
+    let connectResult = withUnsafePointer(to: &address) { pointer in
+        pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+            Darwin.connect(
+                descriptor,
+                $0,
+                socklen_t(MemoryLayout<sockaddr_un>.size)
+            )
+        }
+    }
+    try expect(connectResult == 0, "Test client must connect to bridge.")
+
+    let sentSnapshot = snapshot(tabCount: 3, activeTabId: 1)
+    var snapshotData = try JSONEncoder().encode(sentSnapshot)
+    snapshotData.append(0x0A)
+    let writeResult = snapshotData.withUnsafeBytes {
+        Darwin.write(descriptor, $0.baseAddress, snapshotData.count)
+    }
+    try expect(
+        writeResult == snapshotData.count,
+        "Test client must send a complete snapshot."
+    )
+
+    let deadline = Date().addingTimeInterval(1)
+    while receivedSnapshot == nil && Date() < deadline {
+        RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+    }
+    try expect(
+        receivedSnapshot == sentSnapshot,
+        "Bridge must decode snapshots from the native host."
+    )
+
+    let preview = TabPreview(
+        type: "tab-preview",
+        tabId: 2,
+        capturedAt: 42,
+        dataUrl: try imageDataUrl(width: 1_200, height: 800)
+    )
+    var previewData = try JSONEncoder().encode(preview)
+    previewData.append(0x0A)
+    let previewWriteResult = previewData.withUnsafeBytes {
+        Darwin.write(descriptor, $0.baseAddress, previewData.count)
+    }
+    try expect(
+        previewWriteResult == previewData.count,
+        "Test client must send a complete preview."
+    )
+    let previewDeadline = Date().addingTimeInterval(1)
+    while receivedPreview == nil && Date() < previewDeadline {
+        RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+    }
+    try expect(
+        receivedPreview?.tabId == 2
+            && receivedPreview?.capturedAt == 42,
+        "Bridge must decode preview images off the switching path."
+    )
+    try expect(
+        receivedPreview?.image.size.width ?? .infinity <= 404
+            && receivedPreview?.image.size.height ?? .infinity <= 404,
+        "Bridge must downsample previews to display-sized images."
+    )
+
+    let favicon = TabFavicon(
+        type: "tab-favicon",
+        tabId: 2,
+        pageUrl: "https://2.example.com",
+        dataUrl: try imageDataUrl(width: 256, height: 256)
+    )
+    var faviconData = try JSONEncoder().encode(favicon)
+    faviconData.append(0x0A)
+    let faviconWriteResult = faviconData.withUnsafeBytes {
+        Darwin.write(descriptor, $0.baseAddress, faviconData.count)
+    }
+    try expect(
+        faviconWriteResult == faviconData.count,
+        "Test client must send a complete favicon."
+    )
+    let faviconDeadline = Date().addingTimeInterval(1)
+    while receivedFavicon == nil && Date() < faviconDeadline {
+        RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+    }
+    try expect(
+        receivedFavicon?.tabId == 2
+            && receivedFavicon?.pageUrl == "https://2.example.com",
+        "Bridge must decode favicon images before popup rendering."
+    )
+    try expect(
+        receivedFavicon?.image.size.width ?? .infinity <= 64
+            && receivedFavicon?.image.size.height ?? .infinity <= 64,
+        "Bridge must downsample favicons to display-sized images."
+    )
+
+    bridge.activate(tabId: 2)
+    var response = [UInt8](repeating: 0, count: 256)
+    let responseLength = Darwin.read(
+        descriptor,
+        &response,
+        response.count
+    )
+    try expect(responseLength > 0, "Bridge must send activation requests.")
+    let responseObject = try JSONSerialization.jsonObject(
+        with: Data(response.prefix(responseLength))
+    ) as? [String: Any]
+    try expect(
+        responseObject?["type"] as? String == "activate-tab"
+            && responseObject?["tabId"] as? Int == 2,
+        "Bridge activation request must use the shared protocol."
+    )
+}
+
+private func testKeyboardRouting() throws {
+    try expect(
+        keyboardIntent(
+            kind: .keyDown,
+            keyCode: SwitcherKeyCode.tab,
+            controlPressed: true,
+            shiftPressed: false,
+            isSwitching: false,
+            isChromeFrontmost: true
+        ) == .begin,
+        "Control+Tab in Chrome must begin switching."
+    )
+    try expect(
+        keyboardIntent(
+            kind: .keyDown,
+            keyCode: SwitcherKeyCode.tab,
+            controlPressed: true,
+            shiftPressed: true,
+            isSwitching: true,
+            isChromeFrontmost: true
+        ) == .move(-1),
+        "Shift+Tab must move backward."
+    )
+    try expect(
+        keyboardIntent(
+            kind: .keyDown,
+            keyCode: SwitcherKeyCode.rightArrow,
+            controlPressed: true,
+            shiftPressed: false,
+            isSwitching: true,
+            isChromeFrontmost: true
+        ) == .move(1),
+        "Right Arrow must move forward."
+    )
+    try expect(
+        keyboardIntent(
+            kind: .flagsChanged,
+            keyCode: 0,
+            controlPressed: false,
+            shiftPressed: false,
+            isSwitching: true,
+            isChromeFrontmost: true
+        ) == .finish,
+        "Releasing Control must finish switching."
+    )
+    try expect(
+        keyboardIntent(
+            kind: .keyDown,
+            keyCode: SwitcherKeyCode.tab,
+            controlPressed: true,
+            shiftPressed: false,
+            isSwitching: false,
+            isChromeFrontmost: false
+        ) == .passThrough,
+        "Control+Tab outside Chrome must remain untouched."
+    )
+}
+
+do {
+    try testUsesOnlyFiveTabsAndSelectsPrevious()
+    try testMaximumTabsCanChange()
+    try testOverflowUsesCenteredBalancedRows()
+    try testNavigationWraps()
+    try testPointerSelectionUsesKeyboardSelectionState()
+    try testRefreshKeepsSelection()
+    try testOpenSwitcherKeepsRenderedTabsStable()
+    try testPreviewFieldsDecode()
+    try testPreviewStoreRetainsImageUntilReplacement()
+    try testFaviconStoreMatchesCurrentPage()
+    try testBridgeRoundTrip()
+    try testKeyboardRouting()
+    print("Swift switcher model tests passed.")
+} catch {
+    FileHandle.standardError.write(
+        Data("Swift switcher model tests failed: \(error)\n".utf8)
+    )
+    exit(1)
+}
