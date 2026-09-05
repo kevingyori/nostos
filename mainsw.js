@@ -1,11 +1,13 @@
 const NATIVE_HOST_NAME = "com.nostos.switcher";
-const SNAPSHOT_DELAY_MS = 25;
+const SNAPSHOT_DELAY_MS = 35;
 const CAPTURE_DELAY_MS = 750;
 const CAPTURE_MIN_INTERVAL_MS = 550;
 const PREVIEW_TAB_LIMIT = 20;
+const MAX_SNAPSHOT_TABS = 50;
 const PREVIEW_QUALITY = 45;
 const FAVICON_SIZE = 32;
 const MAX_FAVICON_BYTES = 128 * 1024;
+const MAX_FAVICON_CACHE_ENTRIES = 100;
 const MAX_RECONNECT_DELAY_MS = 60_000;
 
 let nativePort = null;
@@ -17,6 +19,8 @@ let reconnectDelayMs = 1_000;
 const previewCache = new Map();
 const faviconCache = new Map();
 const faviconRequests = new Map();
+const faviconQueue = [];
+let faviconProcessing = false;
 let captureTimer = null;
 let pendingCapture = null;
 let lastCaptureStartedAt = 0;
@@ -43,6 +47,11 @@ function orderedTabs(tabs, activeTabId) {
 }
 
 function serializeTab(tab, preview) {
+  let favIconUrl = tab.favIconUrl || "";
+  if (favIconUrl.startsWith("data:") && favIconUrl.length > 2048) {
+    favIconUrl = "";
+  }
+
   const serialized = {
     id: tab.id,
     windowId: tab.windowId,
@@ -51,7 +60,7 @@ function serializeTab(tab, preview) {
     pinned: tab.pinned,
     title: tab.title || "Untitled tab",
     url: tab.url || "",
-    favIconUrl: tab.favIconUrl || "",
+    favIconUrl,
     lastAccessed: tab.lastAccessed ?? 0
   };
 
@@ -78,23 +87,19 @@ async function sendSnapshot() {
     }
     const activeTabId = activeTabs[0]?.id ?? null;
     const ordered = orderedTabs(tabs, activeTabId);
-    const previewTabs = ordered.slice(0, PREVIEW_TAB_LIMIT);
+    const snapshotTabs = ordered.slice(0, MAX_SNAPSHOT_TABS);
+    const previewTabs = snapshotTabs.slice(0, PREVIEW_TAB_LIMIT);
     const previewTabIds = new Set(previewTabs.map((tab) => tab.id));
     for (const tabId of previewCache.keys()) {
       if (!previewTabIds.has(tabId)) {
         previewCache.delete(tabId);
       }
     }
-    for (const tabId of faviconCache.keys()) {
-      if (!previewTabIds.has(tabId)) {
-        faviconCache.delete(tabId);
-      }
-    }
     port.postMessage({
       type: "tabs-snapshot",
       generatedAt: Date.now(),
       activeTabId,
-      tabs: ordered.map((tab, index) =>
+      tabs: snapshotTabs.map((tab, index) =>
         serializeTab(
           tab,
           index < PREVIEW_TAB_LIMIT ? previewCache.get(tab.id) : null
@@ -102,7 +107,7 @@ async function sendSnapshot() {
       )
     });
     for (const tab of previewTabs) {
-      void ensureTabFavicon(tab);
+      queueTabFavicon(tab);
     }
   } catch (error) {
     console.error("Nostos could not send the tab snapshot.", error);
@@ -168,6 +173,35 @@ function bytesToBase64(bytes) {
   return btoa(binary);
 }
 
+async function processFaviconQueue() {
+  if (faviconProcessing) {
+    return;
+  }
+  faviconProcessing = true;
+  try {
+    while (faviconQueue.length > 0) {
+      const tab = faviconQueue.shift();
+      await ensureTabFavicon(tab);
+    }
+  } finally {
+    faviconProcessing = false;
+  }
+}
+
+function queueTabFavicon(tab) {
+  if (!Number.isInteger(tab.id) || !tab.url) {
+    return;
+  }
+  const cached = faviconCache.get(tab.id);
+  if (cached?.pageUrl === tab.url || faviconRequests.get(tab.id) === tab.url) {
+    return;
+  }
+  if (!faviconQueue.some((item) => item.id === tab.id)) {
+    faviconQueue.push(tab);
+  }
+  void processFaviconQueue();
+}
+
 async function ensureTabFavicon(tab) {
   if (!Number.isInteger(tab.id) || !tab.url) {
     return;
@@ -191,8 +225,8 @@ async function ensureTabFavicon(tab) {
     if (blob.size === 0 || blob.size > MAX_FAVICON_BYTES) {
       throw new Error(`favicon size ${blob.size} is outside the allowed range`);
     }
-    const currentTab = await chrome.tabs.get(tab.id);
-    if (currentTab.url !== tab.url) {
+    const currentTab = await chrome.tabs.get(tab.id).catch(() => null);
+    if (!currentTab || currentTab.url !== tab.url) {
       return;
     }
 
@@ -203,6 +237,12 @@ async function ensureTabFavicon(tab) {
       dataUrl: `data:${contentType};base64,${bytesToBase64(bytes)}`
     };
     faviconCache.set(tab.id, favicon);
+    if (faviconCache.size > MAX_FAVICON_CACHE_ENTRIES) {
+      const oldestKey = faviconCache.keys().next().value;
+      if (oldestKey !== undefined) {
+        faviconCache.delete(oldestKey);
+      }
+    }
     sendTabFavicon(nativePort, tab.id, favicon);
   } catch (error) {
     console.warn(`Nostos could not load favicon for tab ${tab.id}.`, error);
@@ -403,6 +443,17 @@ chrome.tabs.onReplaced.addListener((addedTabId, removedTabId) => {
   });
 });
 chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
+  const isRelevant =
+    changeInfo.url !== undefined
+    || changeInfo.title !== undefined
+    || changeInfo.pinned !== undefined
+    || changeInfo.favIconUrl !== undefined
+    || changeInfo.status === "complete";
+
+  if (!isRelevant) {
+    return;
+  }
+
   if (changeInfo.url !== undefined) {
     previewCache.delete(tabId);
     faviconCache.delete(tabId);

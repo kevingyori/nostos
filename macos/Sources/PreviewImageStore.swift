@@ -36,13 +36,19 @@ final class FaviconImageStore {
     private var favicons: [Int: TabFaviconImage] = [:]
 
     func update(state: SwitcherState) {
-        var pageUrlsByTabId: [Int: String] = [:]
-        pageUrlsByTabId.reserveCapacity(state.tabs.count)
         for tab in state.tabs {
-            pageUrlsByTabId[tab.id] = tab.url
+            if let current = favicons[tab.id], current.pageUrl != tab.url {
+                favicons.removeValue(forKey: tab.id)
+            }
         }
-        favicons = favicons.filter {
-            pageUrlsByTabId[$0.key] == $0.value.pageUrl
+        if favicons.count > 100 {
+            let activeIds = Set(state.tabs.map(\.id))
+            for id in favicons.keys where !activeIds.contains(id) {
+                favicons.removeValue(forKey: id)
+                if favicons.count <= 100 {
+                    break
+                }
+            }
         }
     }
 
