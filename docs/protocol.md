@@ -1,6 +1,6 @@
 # Nostos wire protocol
 
-Status: implementation contract for phase 0 of `agent-plan.md`. All four
+Status: implementation contract for phases 0 and 1 of `agent-plan.md`. All four
 implementations (Swift app, Swift host, Node dev host, Rust CLI), the extension,
 and the tests follow this document.
 
@@ -150,9 +150,44 @@ Snapshots carry `sourceId`, `profileId`, and `revision`:
   "revision": 7,
   "generatedAt": 0,
   "activeTabId": 123,
-  "tabs": [ ... ]
+  "groups": [
+    {
+      "id": 4,
+      "windowId": 1,
+      "title": "Work",
+      "color": "blue",
+      "collapsed": false
+    }
+  ],
+  "tabs": [
+    {
+      "id": 123,
+      "windowId": 1,
+      "index": 0,
+      "active": true,
+      "pinned": false,
+      "groupId": 4,
+      "muted": false,
+      "audible": false,
+      "discarded": false,
+      "title": "Example",
+      "url": "https://example.com",
+      "favIconUrl": "https://example.com/favicon.ico",
+      "lastAccessed": 0,
+      "previewCapturedAt": 0
+    }
+  ]
 }
 ```
+
+- Phase 1 additions are optional within version 1: a consumer must tolerate
+  absent `groups`, `groupId`, `muted`, `audible`, and `discarded`.
+- `groupId` is `null` for ungrouped tabs; Chrome's `-1` sentinel is never sent
+  on the wire.
+- `groups` lists every open group: `id`, `windowId`, `title`, `color`,
+  `collapsed`.
+- `tabs` arrives in most-recently-used order. Sidebar order (windows ascending
+  by id, tabs by `index` within a window) is derived by consumers.
 
 The app keeps the latest snapshot per source. A snapshot with a revision that
 is not greater than the last one for that `sourceId` is dropped.

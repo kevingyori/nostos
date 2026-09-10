@@ -67,11 +67,23 @@ export interface TabSummary {
   index: number;
   active: boolean;
   pinned: boolean;
+  groupId?: number | null;
+  muted?: boolean;
+  audible?: boolean;
+  discarded?: boolean;
   title: string;
   url: string;
   favIconUrl?: string;
   previewCapturedAt?: number;
   lastAccessed: number;
+}
+
+export interface TabGroup {
+  id: number;
+  windowId: number;
+  title: string;
+  color: string;
+  collapsed: boolean;
 }
 
 export interface TabsSnapshot {
@@ -81,6 +93,7 @@ export interface TabsSnapshot {
   revision: number;
   generatedAt: number;
   activeTabId: number | null;
+  groups?: TabGroup[];
   tabs: TabSummary[];
 }
 
@@ -395,6 +408,9 @@ export function isTabsSnapshot(message: unknown): message is TabsSnapshot {
     typeof message.generatedAt === "number" &&
     (message.activeTabId === null ||
       Number.isInteger(message.activeTabId)) &&
+    (message.groups === undefined ||
+      (Array.isArray(message.groups) &&
+        message.groups.every(isTabGroup))) &&
     Array.isArray(message.tabs) &&
     message.tabs.every(isTabSummary)
   );
@@ -502,6 +518,12 @@ function isTabSummary(tab: unknown): tab is TabSummary {
     Number.isInteger(tab.index) &&
     typeof tab.active === "boolean" &&
     typeof tab.pinned === "boolean" &&
+    (tab.groupId === undefined ||
+      tab.groupId === null ||
+      Number.isInteger(tab.groupId)) &&
+    (tab.muted === undefined || typeof tab.muted === "boolean") &&
+    (tab.audible === undefined || typeof tab.audible === "boolean") &&
+    (tab.discarded === undefined || typeof tab.discarded === "boolean") &&
     typeof tab.title === "string" &&
     typeof tab.url === "string" &&
     (tab.favIconUrl === undefined || typeof tab.favIconUrl === "string") &&
@@ -510,6 +532,17 @@ function isTabSummary(tab: unknown): tab is TabSummary {
       || typeof tab.previewCapturedAt === "number"
     ) &&
     typeof tab.lastAccessed === "number"
+  );
+}
+
+export function isTabGroup(group: unknown): group is TabGroup {
+  return (
+    isRecord(group) &&
+    Number.isInteger(group.id) &&
+    Number.isInteger(group.windowId) &&
+    typeof group.title === "string" &&
+    typeof group.color === "string" &&
+    typeof group.collapsed === "boolean"
   );
 }
 

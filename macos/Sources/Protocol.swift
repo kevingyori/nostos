@@ -168,17 +168,133 @@ enum JSONValue: Codable, Equatable {
     }
 }
 
+struct TabGroup: Codable, Equatable {
+    let id: Int
+    let windowId: Int
+    let title: String
+    let color: String
+    let collapsed: Bool
+}
+
 struct TabSummary: Codable, Equatable, Identifiable {
     let id: Int
     let windowId: Int
     let index: Int
     let active: Bool
     let pinned: Bool
+    let groupId: Int?
+    let muted: Bool
+    let audible: Bool
+    let discarded: Bool
     let title: String
     let url: String
     let favIconUrl: String?
     let previewCapturedAt: Double?
     let lastAccessed: Double
+
+    init(
+        id: Int,
+        windowId: Int,
+        index: Int,
+        active: Bool,
+        pinned: Bool,
+        title: String,
+        url: String,
+        favIconUrl: String?,
+        previewCapturedAt: Double?,
+        lastAccessed: Double,
+        groupId: Int? = nil,
+        muted: Bool = false,
+        audible: Bool = false,
+        discarded: Bool = false
+    ) {
+        self.id = id
+        self.windowId = windowId
+        self.index = index
+        self.active = active
+        self.pinned = pinned
+        self.title = title
+        self.url = url
+        self.favIconUrl = favIconUrl
+        self.previewCapturedAt = previewCapturedAt
+        self.lastAccessed = lastAccessed
+        self.groupId = groupId
+        self.muted = muted
+        self.audible = audible
+        self.discarded = discarded
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id
+        case windowId
+        case index
+        case active
+        case pinned
+        case groupId
+        case muted
+        case audible
+        case discarded
+        case title
+        case url
+        case favIconUrl
+        case previewCapturedAt
+        case lastAccessed
+    }
+
+    /// Version 1 additions are optional, so decode them defensively; a
+    /// snapshot from an extension that has not been reloaded yet must still
+    /// work.
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decode(Int.self, forKey: .id)
+        windowId = try container.decode(Int.self, forKey: .windowId)
+        index = try container.decode(Int.self, forKey: .index)
+        active = try container.decode(Bool.self, forKey: .active)
+        pinned = try container.decode(Bool.self, forKey: .pinned)
+        groupId = try container.decodeIfPresent(Int.self, forKey: .groupId)
+        muted = try container.decodeIfPresent(Bool.self, forKey: .muted)
+            ?? false
+        audible = try container.decodeIfPresent(Bool.self, forKey: .audible)
+            ?? false
+        discarded = try container.decodeIfPresent(
+            Bool.self,
+            forKey: .discarded
+        ) ?? false
+        title = try container.decode(String.self, forKey: .title)
+        url = try container.decode(String.self, forKey: .url)
+        favIconUrl = try container.decodeIfPresent(
+            String.self,
+            forKey: .favIconUrl
+        )
+        previewCapturedAt = try container.decodeIfPresent(
+            Double.self,
+            forKey: .previewCapturedAt
+        )
+        lastAccessed = try container.decode(Double.self, forKey: .lastAccessed)
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(id, forKey: .id)
+        try container.encode(windowId, forKey: .windowId)
+        try container.encode(index, forKey: .index)
+        try container.encode(active, forKey: .active)
+        try container.encode(pinned, forKey: .pinned)
+        // `groupId` stays present as null when ungrouped; encode the optional
+        // directly instead of using encodeIfPresent.
+        try container.encode(groupId, forKey: .groupId)
+        try container.encode(muted, forKey: .muted)
+        try container.encode(audible, forKey: .audible)
+        try container.encode(discarded, forKey: .discarded)
+        try container.encode(title, forKey: .title)
+        try container.encode(url, forKey: .url)
+        try container.encodeIfPresent(favIconUrl, forKey: .favIconUrl)
+        try container.encodeIfPresent(
+            previewCapturedAt,
+            forKey: .previewCapturedAt
+        )
+        try container.encode(lastAccessed, forKey: .lastAccessed)
+    }
 
     var displayHost: String {
         guard let host = URL(string: url)?.host(), !host.isEmpty else {
@@ -207,6 +323,7 @@ struct TabsSnapshot: Codable, Equatable {
     let revision: Int
     let generatedAt: Double
     let activeTabId: Int?
+    let groups: [TabGroup]?
     let tabs: [TabSummary]
 
     init(
@@ -216,7 +333,8 @@ struct TabsSnapshot: Codable, Equatable {
         revision: Int,
         generatedAt: Double,
         activeTabId: Int?,
-        tabs: [TabSummary]
+        tabs: [TabSummary],
+        groups: [TabGroup]? = nil
     ) {
         self.type = type
         self.sourceId = sourceId
@@ -224,6 +342,7 @@ struct TabsSnapshot: Codable, Equatable {
         self.revision = revision
         self.generatedAt = generatedAt
         self.activeTabId = activeTabId
+        self.groups = groups
         self.tabs = tabs
     }
 }

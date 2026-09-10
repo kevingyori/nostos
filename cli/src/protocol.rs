@@ -13,11 +13,29 @@ pub struct TabSummary {
     pub index: i64,
     pub active: bool,
     pub pinned: bool,
+    pub group_id: Option<i64>,
+    #[serde(default)]
+    pub muted: bool,
+    #[serde(default)]
+    pub audible: bool,
+    #[serde(default)]
+    pub discarded: bool,
     pub title: String,
     pub url: String,
     pub fav_icon_url: Option<String>,
     pub preview_captured_at: Option<f64>,
     pub last_accessed: f64,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TabGroup {
+    pub id: i64,
+    pub window_id: i64,
+    pub title: String,
+    pub color: String,
+    pub collapsed: bool,
 }
 
 /// A tab snapshot. Version 1 snapshots always carry the identity fields.
@@ -29,6 +47,8 @@ pub struct TabSummary {
 pub struct Snapshot {
     pub generated_at: f64,
     pub active_tab_id: Option<i64>,
+    #[serde(default)]
+    pub groups: Vec<TabGroup>,
     pub tabs: Vec<TabSummary>,
     pub source_id: Option<String>,
     pub profile_id: String,

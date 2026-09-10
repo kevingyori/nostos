@@ -56,6 +56,7 @@ test("service worker sends hello, MRU snapshots with identity, and command resul
   const portDisconnect = event();
   const onActivated = event();
   const onRemoved = event();
+  const onGroupUpdated = event();
   const captures = [];
   const faviconRequests = [];
   const storage = createStorage();
@@ -66,6 +67,10 @@ test("service worker sends hello, MRU snapshots with identity, and command resul
       index: 0,
       active: false,
       pinned: false,
+      groupId: -1,
+      mutedInfo: { muted: false },
+      audible: false,
+      discarded: false,
       title: "Old",
       url: "https://old.example",
       lastAccessed: 10
@@ -76,6 +81,9 @@ test("service worker sends hello, MRU snapshots with identity, and command resul
       index: 0,
       active: true,
       pinned: false,
+      groupId: -1,
+      audible: true,
+      discarded: false,
       title: "Current",
       url: "https://current.example",
       lastAccessed: 30
@@ -86,10 +94,17 @@ test("service worker sends hello, MRU snapshots with identity, and command resul
       index: 1,
       active: false,
       pinned: true,
+      groupId: 1,
+      mutedInfo: { muted: true },
+      audible: false,
+      discarded: false,
       title: "Previous",
       url: "chrome://extensions",
       lastAccessed: 20
     }
+  ];
+  const groups = [
+    { id: 1, windowId: 1, title: "Work", color: "blue", collapsed: false }
   ];
   const updatedWindows = [];
   const updatedTabs = [];
@@ -156,6 +171,15 @@ test("service worker sends hello, MRU snapshots with identity, and command resul
       onRemoved,
       onReplaced: event(),
       onUpdated: event()
+    },
+    tabGroups: {
+      query() {
+        return Promise.resolve(groups);
+      },
+      onCreated: event(),
+      onMoved: event(),
+      onRemoved: event(),
+      onUpdated: onGroupUpdated
     },
     windows: {
       update(windowId, update) {
@@ -235,6 +259,33 @@ test("service worker sends hello, MRU snapshots with identity, and command resul
     [20, 30, 10]
   );
   assert.equal(firstSnapshot.tabs.length, 3);
+  assert.deepEqual(firstSnapshot.groups, [
+    { id: 1, windowId: 1, title: "Work", color: "blue", collapsed: false }
+  ]);
+  const tabsById = new Map(firstSnapshot.tabs.map((tab) => [tab.id, tab]));
+  assert.equal(
+    tabsById.get(10).groupId,
+    null,
+    "Chrome's -1 group id must become null."
+  );
+  assert.equal(tabsById.get(20).groupId, null);
+  assert.equal(tabsById.get(20).muted, false);
+  assert.equal(tabsById.get(20).audible, true);
+  assert.equal(tabsById.get(20).discarded, false);
+  assert.equal(tabsById.get(30).groupId, 1);
+  assert.equal(tabsById.get(30).muted, true);
+  assert.equal(tabsById.get(30).audible, false);
+
+  // Group changes must refresh the snapshot with the new group state.
+  const snapshotsBeforeGroupChange = snapshots(sent).length;
+  groups[0].title = "Work Updated";
+  onGroupUpdated.emit({ id: 1, windowId: 1, title: "Work Updated" });
+  await waitFor(() => snapshots(sent).length > snapshotsBeforeGroupChange);
+  assert.equal(
+    snapshots(sent).at(-1).groups[0].title,
+    "Work Updated",
+    "Tab group updates must be republished."
+  );
 
   await waitFor(
     () =>

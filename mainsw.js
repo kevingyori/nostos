@@ -145,6 +145,11 @@ function serializeTab(tab, preview) {
     index: tab.index,
     active: tab.active,
     pinned: tab.pinned,
+    groupId:
+      Number.isInteger(tab.groupId) && tab.groupId !== -1 ? tab.groupId : null,
+    muted: tab.mutedInfo?.muted === true,
+    audible: tab.audible === true,
+    discarded: tab.discarded === true,
     title: tab.title || "Untitled tab",
     url: tab.url || "",
     favIconUrl,
@@ -157,6 +162,29 @@ function serializeTab(tab, preview) {
   return serialized;
 }
 
+function serializeGroup(group) {
+  return {
+    id: group.id,
+    windowId: group.windowId,
+    title: group.title || "",
+    color: group.color || "grey",
+    collapsed: group.collapsed === true
+  };
+}
+
+async function queryTabGroups() {
+  if (!chrome.tabGroups?.query) {
+    return [];
+  }
+
+  try {
+    return await chrome.tabGroups.query({});
+  } catch (error) {
+    console.warn("Nostos could not read tab groups.", error);
+    return [];
+  }
+}
+
 async function sendSnapshot() {
   const port = nativePort;
   if (!port) {
@@ -165,9 +193,10 @@ async function sendSnapshot() {
 
   snapshotInFlight = true;
   try {
-    const [tabs, activeTabs] = await Promise.all([
+    const [tabs, activeTabs, groups] = await Promise.all([
       chrome.tabs.query({}),
-      chrome.tabs.query({ active: true, lastFocusedWindow: true })
+      chrome.tabs.query({ active: true, lastFocusedWindow: true }),
+      queryTabGroups()
     ]);
     if (nativePort !== port) {
       return;
@@ -189,6 +218,7 @@ async function sendSnapshot() {
       revision: revision + 1,
       generatedAt: Date.now(),
       activeTabId,
+      groups: groups.map(serializeGroup),
       tabs: snapshotTabs.map((tab, index) =>
         serializeTab(
           tab,
@@ -652,6 +682,17 @@ for (const event of tabEvents) {
   event.addListener(scheduleSnapshot);
 }
 
+const tabGroupEvents = [
+  chrome.tabGroups?.onCreated,
+  chrome.tabGroups?.onMoved,
+  chrome.tabGroups?.onRemoved,
+  chrome.tabGroups?.onUpdated
+];
+
+for (const event of tabGroupEvents) {
+  event?.addListener(scheduleSnapshot);
+}
+
 chrome.windows.onCreated.addListener(scheduleSnapshot);
 chrome.tabs.onActivated.addListener(({ tabId, windowId }) => {
   scheduleSnapshot();
@@ -686,6 +727,10 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
     changeInfo.url !== undefined
     || changeInfo.title !== undefined
     || changeInfo.pinned !== undefined
+    || changeInfo.groupId !== undefined
+    || changeInfo.mutedInfo !== undefined
+    || changeInfo.audible !== undefined
+    || changeInfo.discarded !== undefined
     || changeInfo.favIconUrl !== undefined
     || changeInfo.status === "complete";
 

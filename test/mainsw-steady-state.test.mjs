@@ -103,6 +103,15 @@ function createHarness({ tabs, fetchImpl }) {
       onReplaced: event(),
       onUpdated
     },
+    tabGroups: {
+      query() {
+        return Promise.resolve([]);
+      },
+      onCreated: event(),
+      onMoved: event(),
+      onRemoved: event(),
+      onUpdated: event()
+    },
     windows: {
       update() {
         return Promise.resolve();

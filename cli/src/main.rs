@@ -1,24 +1,25 @@
 mod bridge;
 mod protocol;
 
+use std::collections::HashMap;
 use std::env;
 use std::io::Write;
 use std::path::PathBuf;
 use std::time::Duration;
 
 use bridge::{Bridge, ConnectedSnapshot};
-use protocol::TabSummary;
+use protocol::{TabGroup, TabSummary};
 
 const DEFAULT_TIMEOUT_MS: u64 = 3000;
 
 const HELP: &str = r#"Nostos tab switcher
 
 Usage:
-  nostos list [--json]
-  nostos switch <selector> [--id]
+  nostos list [--mru] [--json]
+  nostos switch <selector> [--mru] [--id]
 
 Commands:
-  list                 List open tabs, most recently used first
+  list                 List open tabs grouped by window in sidebar order
   switch <selector>    Activate a tab
 
 Selectors:
@@ -27,6 +28,7 @@ Selectors:
   gmail                A tab whose title or URL contains "gmail"
 
 Options:
+  --mru                Use most-recently-used order instead of sidebar order
   --json               Print the full snapshot as JSON (list only)
   --id                 Treat the selector as a tab id
   -h, --help           Show this help
@@ -53,8 +55,12 @@ pub type Result<T> = std::result::Result<T, CliError>;
 
 enum Command {
     Help,
-    List { json: bool },
-    Switch { selector: String, force_id: bool },
+    List { json: bool, mru: bool },
+    Switch {
+        selector: String,
+        force_id: bool,
+        mru: bool,
+    },
 }
 
 fn main() {
@@ -83,14 +89,21 @@ fn run() -> Result<()> {
         Command::Help => {
             write_stdout(HELP)
         }
-        Command::List { json } => run_list(json),
-        Command::Switch { selector, force_id } => run_switch(&selector, force_id),
+        Command::List { json, mru } => run_list(json, mru),
+        Command::Switch {
+            selector,
+            force_id,
+            mru,
+        } => run_switch(&selector, force_id, mru),
     }
 }
 
 fn parse_args(args: &[String]) -> Result<Command> {
     let Some(first) = args.first() else {
-        return Ok(Command::List { json: false });
+        return Ok(Command::List {
+            json: false,
+            mru: false,
+        });
     };
 
     if first == "help" || first == "-h" || first == "--help" {
@@ -99,9 +112,11 @@ fn parse_args(args: &[String]) -> Result<Command> {
 
     if first == "list" {
         let mut json = false;
+        let mut mru = false;
         for arg in &args[1..] {
             match arg.as_str() {
                 "--json" => json = true,
+                "--mru" => mru = true,
                 "-h" | "--help" => return Ok(Command::Help),
                 _ => {
                     return Err(CliError::new(format!(
@@ -110,15 +125,17 @@ fn parse_args(args: &[String]) -> Result<Command> {
                 }
             }
         }
-        return Ok(Command::List { json });
+        return Ok(Command::List { json, mru });
     }
 
     if first == "switch" {
         let mut force_id = false;
+        let mut mru = false;
         let mut selectors: Vec<&String> = Vec::new();
         for arg in &args[1..] {
             match arg.as_str() {
                 "--id" => force_id = true,
+                "--mru" => mru = true,
                 "-h" | "--help" => return Ok(Command::Help),
                 _ if arg.starts_with('-') => {
                     return Err(CliError::new(format!(
@@ -136,6 +153,7 @@ fn parse_args(args: &[String]) -> Result<Command> {
         return Ok(Command::Switch {
             selector: selectors[0].clone(),
             force_id,
+            mru,
         });
     }
 
@@ -144,7 +162,7 @@ fn parse_args(args: &[String]) -> Result<Command> {
     )))
 }
 
-fn run_list(json: bool) -> Result<()> {
+fn run_list(json: bool, mru: bool) -> Result<()> {
     let timeout = command_timeout();
     let mut bridge = Bridge::connect(&socket_path()?, timeout)?;
     let snapshot = bridge.wait_for_snapshot(timeout)?;
@@ -153,17 +171,17 @@ fn run_list(json: bool) -> Result<()> {
             .map_err(|error| CliError::new(format!("Could not encode the snapshot: {error}")))?;
         write_stdout(&format!("{output}\n"))?;
     } else {
-        print_tabs(snapshot)?;
+        print_tabs(snapshot, mru)?;
     }
     Ok(())
 }
 
-fn run_switch(selector: &str, force_id: bool) -> Result<()> {
+fn run_switch(selector: &str, force_id: bool, mru: bool) -> Result<()> {
     let timeout = command_timeout();
     let mut bridge = Bridge::connect(&socket_path()?, timeout)?;
     let resolved = {
         let snapshot = bridge.wait_for_snapshot(timeout)?;
-        let tab = resolve_tab(snapshot, selector, force_id)?;
+        let tab = resolve_tab(snapshot, selector, force_id, mru)?;
         ResolvedTab {
             id: tab.id,
             title: tab_title(tab),
@@ -184,12 +202,24 @@ struct ResolvedTab {
     host: String,
 }
 
+/// The tabs in the requested order. Sidebar order is Chrome's tab strip
+/// order: windows ascending by id, tabs by index within each window. The
+/// snapshot itself arrives in most-recently-used order.
+fn ordered_tabs(snapshot: &ConnectedSnapshot, mru: bool) -> Vec<&TabSummary> {
+    let mut tabs: Vec<&TabSummary> = snapshot.parsed.tabs.iter().collect();
+    if !mru {
+        tabs.sort_by_key(|tab| (tab.window_id, tab.index));
+    }
+    tabs
+}
+
 fn resolve_tab<'a>(
     snapshot: &'a ConnectedSnapshot,
     selector: &str,
     force_id: bool,
+    mru: bool,
 ) -> Result<&'a TabSummary> {
-    let tabs = &snapshot.parsed.tabs;
+    let tabs = ordered_tabs(snapshot, mru);
     let trimmed = selector.trim();
     if trimmed.is_empty() {
         return Err(CliError::new("\"switch\" needs a non-empty tab selector."));
@@ -206,15 +236,16 @@ fn resolve_tab<'a>(
         return tabs
             .iter()
             .find(|tab| tab.id == id)
+            .copied()
             .ok_or_else(|| CliError::new(format!("No open tab has id {id}.")));
     }
 
     if numeric {
         if let Ok(number) = trimmed.parse::<i64>() {
             if number >= 1 && (number as usize) <= tabs.len() {
-                return Ok(&tabs[number as usize - 1]);
+                return Ok(tabs[number as usize - 1]);
             }
-            if let Some(tab) = tabs.iter().find(|tab| tab.id == number) {
+            if let Some(tab) = tabs.iter().find(|tab| tab.id == number).copied() {
                 return Ok(tab);
             }
             return Err(CliError::new(format!(
@@ -235,7 +266,7 @@ fn resolve_tab<'a>(
                 .to_lowercase()
                 .contains(&needle)
         })
-        .map(|(index, tab)| (tab, index))
+        .map(|(index, tab)| (*tab, index))
         .collect();
     if matches.is_empty() {
         return Err(CliError::new(format!(
@@ -258,25 +289,102 @@ fn resolve_tab<'a>(
     Ok(matches[0].0)
 }
 
-fn print_tabs(snapshot: &ConnectedSnapshot) -> Result<()> {
+fn print_tabs(snapshot: &ConnectedSnapshot, mru: bool) -> Result<()> {
     let tabs = &snapshot.parsed.tabs;
     let width = tabs.len().to_string().len();
+    let groups: HashMap<i64, &TabGroup> = snapshot
+        .parsed
+        .groups
+        .iter()
+        .map(|group| (group.id, group))
+        .collect();
     let mut output = String::new();
-    for (index, tab) in tabs.iter().enumerate() {
-        let marker = if snapshot.parsed.active_tab_id == Some(tab.id) {
-            '*'
-        } else {
-            ' '
-        };
-        output.push_str(&format!(
-            "{marker} {:>width$}  {} ({})\n",
-            index + 1,
-            tab_title(tab),
-            display_host(&tab.url),
-            width = width
-        ));
+
+    if mru {
+        for (index, tab) in tabs.iter().enumerate() {
+            let group = tab.group_id.and_then(|id| groups.get(&id).copied());
+            output.push_str(&tab_line(
+                index + 1,
+                width,
+                tab,
+                snapshot.parsed.active_tab_id == Some(tab.id),
+                group,
+            ));
+        }
+    } else {
+        let mut current_window = None;
+        for (index, tab) in ordered_tabs(snapshot, false).iter().enumerate() {
+            if current_window != Some(tab.window_id) {
+                output.push_str(&format!("Window {}\n", tab.window_id));
+                current_window = Some(tab.window_id);
+            }
+            let group = tab.group_id.and_then(|id| groups.get(&id).copied());
+            output.push_str(&tab_line(
+                index + 1,
+                width,
+                tab,
+                snapshot.parsed.active_tab_id == Some(tab.id),
+                group,
+            ));
+        }
     }
+
     write_stdout(&output)
+}
+
+fn tab_line(
+    number: usize,
+    width: usize,
+    tab: &TabSummary,
+    active: bool,
+    group: Option<&TabGroup>,
+) -> String {
+    let marker = if active { '*' } else { ' ' };
+    let mut label = String::new();
+    if let Some(group) = group {
+        label.push_str(&group_label(group));
+        label.push(' ');
+    }
+    label.push_str(&tab_title(tab));
+
+    let states = tab_states(tab);
+    let annotations = if states.is_empty() {
+        String::new()
+    } else {
+        format!(" [{}]", states.join(", "))
+    };
+
+    format!(
+        "{marker} {number:>width$}  {label} ({}){annotations}\n",
+        display_host(&tab.url)
+    )
+}
+
+fn group_label(group: &TabGroup) -> String {
+    let title = clean_text(&group.title);
+    let title = title.trim();
+    if title.is_empty() {
+        format!("[group {}]", group.id)
+    } else {
+        format!("[{title}]")
+    }
+}
+
+fn tab_states(tab: &TabSummary) -> Vec<&'static str> {
+    let mut states = Vec::new();
+    if tab.pinned {
+        states.push("pinned");
+    }
+    if tab.muted {
+        states.push("muted");
+    }
+    if tab.audible {
+        states.push("audible");
+    }
+    if tab.discarded {
+        states.push("discarded");
+    }
+    states
 }
 
 fn tab_title(tab: &TabSummary) -> String {

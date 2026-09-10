@@ -320,6 +320,102 @@ private func testPreviewFieldsDecode() throws {
     )
 }
 
+private func testGroupFieldsDecodeAndReencode() throws {
+    let data = Data(
+        """
+        {
+          "type": "tabs-snapshot",
+          "sourceId": "source-1",
+          "profileId": "profile-1",
+          "revision": 2,
+          "generatedAt": 3,
+          "activeTabId": 7,
+          "groups": [
+            {
+              "id": 4,
+              "windowId": 1,
+              "title": "Work",
+              "color": "blue",
+              "collapsed": true
+            }
+          ],
+          "tabs": [
+            {
+              "id": 7,
+              "windowId": 1,
+              "index": 0,
+              "active": true,
+              "pinned": false,
+              "groupId": 4,
+              "muted": true,
+              "audible": false,
+              "discarded": true,
+              "title": "Grouped",
+              "url": "https://grouped.example",
+              "lastAccessed": 5
+            },
+            {
+              "id": 8,
+              "windowId": 1,
+              "index": 1,
+              "active": false,
+              "pinned": true,
+              "groupId": null,
+              "title": "Ungrouped",
+              "url": "https://ungrouped.example",
+              "lastAccessed": 4
+            }
+          ]
+        }
+        """.utf8
+    )
+    let snapshot = try JSONDecoder().decode(TabsSnapshot.self, from: data)
+    try expect(
+        snapshot.groups?.count == 1
+            && snapshot.groups?.first
+                == TabGroup(
+                    id: 4,
+                    windowId: 1,
+                    title: "Work",
+                    color: "blue",
+                    collapsed: true
+                ),
+        "Swift must decode the tab group list."
+    )
+    let grouped = snapshot.tabs[0]
+    try expect(
+        grouped.groupId == 4
+            && grouped.muted
+            && !grouped.audible
+            && grouped.discarded,
+        "Swift must decode per-tab group, audio, and discard state."
+    )
+    let ungrouped = snapshot.tabs[1]
+    try expect(
+        ungrouped.groupId == nil && !ungrouped.muted,
+        "Swift must default optional tab state for old extensions."
+    )
+
+    // The app re-encodes snapshots for CLI consumers, so the group list and
+    // an explicit null group id must survive the round trip.
+    let encoded = try JSONEncoder().encode(snapshot)
+    guard let object = try JSONSerialization.jsonObject(with: encoded)
+        as? [String: Any],
+        let encodedTabs = object["tabs"] as? [[String: Any]] else {
+        throw TestFailure(description: "Encoded snapshot must be an object.")
+    }
+    try expect(
+        object["groups"] != nil,
+        "Re-encoding must keep the group list."
+    )
+    try expect(
+        encodedTabs.count == 2
+            && encodedTabs[0]["groupId"] as? Int == 4
+            && encodedTabs[1]["groupId"] as? NSNull != nil,
+        "Re-encoding must keep null group ids for ungrouped tabs."
+    )
+}
+
 private func testPreviewStoreRetainsImageUntilReplacement() throws {
     let firstImage = NSImage(size: NSSize(width: 1, height: 1))
     let secondImage = NSImage(size: NSSize(width: 2, height: 2))
@@ -1052,6 +1148,7 @@ do {
     try testRefreshKeepsSelection()
     try testOpenSwitcherKeepsRenderedTabsStable()
     try testPreviewFieldsDecode()
+    try testGroupFieldsDecodeAndReencode()
     try testPreviewStoreRetainsImageUntilReplacement()
     try testFaviconStoreMatchesCurrentPage()
     try testBridgeRoundTrip()

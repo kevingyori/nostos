@@ -139,6 +139,9 @@ const SNAPSHOT = {
   revision: 1,
   generatedAt: 1,
   activeTabId: 2,
+  groups: [
+    { id: 4, windowId: 1, title: "Work", color: "blue", collapsed: false }
+  ],
   tabs: [
     {
       id: 2,
@@ -146,6 +149,10 @@ const SNAPSHOT = {
       index: 0,
       active: true,
       pinned: false,
+      groupId: 4,
+      muted: false,
+      audible: true,
+      discarded: false,
       title: "Current",
       url: "https://example.com",
       previewCapturedAt: 42,

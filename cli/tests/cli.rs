@@ -200,8 +200,81 @@ fn snapshot() -> Value {
     })
 }
 
+/// A snapshot where most-recently-used order, sidebar order, and list
+/// numbering all disagree, with groups and tab state to annotate.
+fn ordered_snapshot() -> Value {
+    json!({
+        "type": "tabs-snapshot",
+        "sourceId": "source-1",
+        "profileId": "profile-1",
+        "revision": 7,
+        "generatedAt": 1,
+        "activeTabId": 9,
+        "groups": [
+            {
+                "id": 4,
+                "windowId": 1,
+                "title": "Work",
+                "color": "blue",
+                "collapsed": false
+            },
+            {
+                "id": 5,
+                "windowId": 2,
+                "title": "",
+                "color": "grey",
+                "collapsed": true
+            }
+        ],
+        "tabs": [
+            {
+                "id": 9,
+                "windowId": 2,
+                "index": 0,
+                "active": true,
+                "pinned": false,
+                "groupId": 5,
+                "muted": false,
+                "audible": true,
+                "discarded": false,
+                "title": "Music",
+                "url": "https://music.example",
+                "lastAccessed": 30
+            },
+            {
+                "id": 5,
+                "windowId": 1,
+                "index": 1,
+                "active": false,
+                "pinned": false,
+                "groupId": 4,
+                "muted": true,
+                "audible": false,
+                "discarded": false,
+                "title": "GitHub",
+                "url": "https://github.com/kevingyori/nostos",
+                "lastAccessed": 20
+            },
+            {
+                "id": 6,
+                "windowId": 1,
+                "index": 0,
+                "active": false,
+                "pinned": true,
+                "groupId": null,
+                "muted": false,
+                "audible": false,
+                "discarded": true,
+                "title": "Gmail",
+                "url": "https://mail.google.com/mail/u/0",
+                "lastAccessed": 10
+            }
+        ]
+    })
+}
+
 #[test]
-fn list_prints_tabs_by_recency_with_the_active_tab_marked() {
+fn list_prints_tabs_grouped_by_window_in_sidebar_order() {
     let socket = TempSocket::new();
     let app = FakeApp::start(&socket.path);
     let cli = start_cli(&["list"], &socket.path, &[]);
@@ -214,7 +287,43 @@ fn list_prints_tabs_by_recency_with_the_active_tab_marked() {
     assert_eq!(stderr, "");
     assert_eq!(
         stdout,
-        "* 1  Gmail (mail.google.com)\n  2  GitHub (github.com)\n"
+        "Window 1\n* 1  Gmail (mail.google.com)\n  2  GitHub (github.com)\n"
+    );
+}
+
+#[test]
+fn list_mru_prints_recency_order_and_annotates_state() {
+    let socket = TempSocket::new();
+    let app = FakeApp::start(&socket.path);
+    let cli = start_cli(&["list", "--mru"], &socket.path, &[]);
+    let mut client = app.accept();
+    client.expect_hello();
+    client.send(&ordered_snapshot());
+
+    let (code, stdout, stderr) = cli.wait();
+    assert_eq!(code, 0);
+    assert_eq!(stderr, "");
+    assert_eq!(
+        stdout,
+        "* 1  [group 5] Music (music.example) [audible]\n  2  [Work] GitHub (github.com) [muted]\n  3  Gmail (mail.google.com) [pinned, discarded]\n"
+    );
+}
+
+#[test]
+fn list_sidebar_order_numbers_grouped_windows_and_states() {
+    let socket = TempSocket::new();
+    let app = FakeApp::start(&socket.path);
+    let cli = start_cli(&["list"], &socket.path, &[]);
+    let mut client = app.accept();
+    client.expect_hello();
+    client.send(&ordered_snapshot());
+
+    let (code, stdout, stderr) = cli.wait();
+    assert_eq!(code, 0);
+    assert_eq!(stderr, "");
+    assert_eq!(
+        stdout,
+        "Window 1\n  1  Gmail (mail.google.com) [pinned, discarded]\n  2  [Work] GitHub (github.com) [muted]\nWindow 2\n* 3  [group 5] Music (music.example) [audible]\n"
     );
 }
 
@@ -246,6 +355,36 @@ fn switch_activates_the_tab_at_the_given_list_number() {
     let (code, stdout, _) = cli.wait();
     assert_eq!(code, 0);
     assert_eq!(stdout, "Switched to GitHub (github.com)\n");
+}
+
+#[test]
+fn switch_defaults_to_sidebar_list_numbers() {
+    let socket = TempSocket::new();
+    let app = FakeApp::start(&socket.path);
+    let cli = start_cli(&["switch", "1"], &socket.path, &[]);
+    let mut client = app.accept();
+    client.expect_hello();
+    client.send(&ordered_snapshot());
+    client.complete_activation(6);
+
+    let (code, stdout, _) = cli.wait();
+    assert_eq!(code, 0);
+    assert_eq!(stdout, "Switched to Gmail (mail.google.com)\n");
+}
+
+#[test]
+fn switch_mru_uses_recency_list_numbers() {
+    let socket = TempSocket::new();
+    let app = FakeApp::start(&socket.path);
+    let cli = start_cli(&["switch", "1", "--mru"], &socket.path, &[]);
+    let mut client = app.accept();
+    client.expect_hello();
+    client.send(&ordered_snapshot());
+    client.complete_activation(9);
+
+    let (code, stdout, _) = cli.wait();
+    assert_eq!(code, 0);
+    assert_eq!(stdout, "Switched to Music (music.example)\n");
 }
 
 #[test]

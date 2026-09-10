@@ -75,6 +75,9 @@ from then on Chrome starts Nostos whenever it needs the switcher.
    then press the reload button on the Nostos card on `chrome://extensions`.
 
 The extension folder never moves, so you only have to load it unpacked once.
+Updates that request new Chrome permissions make Chrome flag the extension for
+review; the tab-group release adds `tabGroups`, so the reload in step 2 is
+required before Nostos sees groups.
 
 ## Using the switcher
 
@@ -187,11 +190,18 @@ bun run cli -- list
 bun run cli -- switch 2
 ```
 
-`list` prints open tabs most recently used first, one per line, with `*` on the
-active tab and a number that `switch` accepts. `switch` also takes a tab id or
-a case-insensitive substring of a tab's title or URL; an ambiguous match prints
+`list` prints open tabs grouped by window in sidebar order (pinned first,
+groups contiguous, as in Chrome's tab strip), one per line, with `*` on the
+active tab and a number that `switch` accepts. Lines annotate group membership
+and tab state, for example `  2  [Work] Docs (docs.google.com) [pinned]`.
+`list --mru` switches to most-recently-used order; `switch --mru` interprets
+its list numbers the same way. `switch` also takes a tab id or a
+case-insensitive substring of a tab's title or URL; an ambiguous match prints
 the candidates and exits nonzero. `list --json` prints the full snapshot for
-scripts.
+scripts: a flat `tabs` array with every field, plus the `groups` those tabs
+reference, using the shape documented under [Message
+interface](#message-interface). Tab ids in that output are the unambiguous
+selectors.
 
 Commands are one-shot: each connects to the app, reads its latest snapshot, and
 exits. Commands wait three seconds before reporting that Nostos or Chrome is
@@ -231,6 +241,15 @@ the identity of the Chrome profile session that produced them:
   "revision": 7,
   "generatedAt": 0,
   "activeTabId": 123,
+  "groups": [
+    {
+      "id": 4,
+      "windowId": 1,
+      "title": "Work",
+      "color": "blue",
+      "collapsed": false
+    }
+  ],
   "tabs": [
     {
       "id": 123,
@@ -238,6 +257,10 @@ the identity of the Chrome profile session that produced them:
       "index": 0,
       "active": true,
       "pinned": false,
+      "groupId": 4,
+      "muted": false,
+      "audible": false,
+      "discarded": false,
       "title": "Example",
       "url": "https://example.com",
       "favIconUrl": "https://example.com/favicon.ico",
@@ -251,6 +274,10 @@ the identity of the Chrome profile session that produced them:
 `profileId` is stable for a Chrome profile, `sourceId` is new for every
 native-port session, and `revision` increases with every snapshot.
 `previewCapturedAt` is present only for tabs that already have a screenshot.
+`groupId` is `null` for ungrouped tabs; Chrome's `-1` is never sent. `groups`
+carries every open group, and `muted`, `audible`, and `discarded` are optional
+per-tab state. Snapshots arrive in most-recently-used order; sidebar order is
+derived from `windowId` and `index`.
 
 Screenshot data is sent separately, and only when a preview changes:
 

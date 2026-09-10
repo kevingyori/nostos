@@ -9,6 +9,7 @@
     "favicon",
     "nativeMessaging",
     "storage",
+    "tabGroups",
     "tabs"
   ],
   "host_permissions": [
