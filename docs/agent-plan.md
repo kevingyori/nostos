@@ -134,10 +134,10 @@ Framing and backpressure are the part that matters:
 - Request IDs are client-generated ULIDs, unique among in-flight requests.
 
 Versioning: negotiate the highest common version; additions within a version
-are optional and unknown fields are ignored. Components do not update
-atomically (a profile can hold an old extension; an installed CLI can lag the
-app bundle), so support N and N-1 across a release transition. The
-extension-to-host stdio link needs its own versioned handshake as well.
+are optional and unknown fields are ignored. This is a single-user deployment:
+components update together, so there is no N-1 translation and every component
+speaks version 1. The version range exists for future evolution. The
+extension-to-host stdio link has its own versioned handshake as well.
 
 ## Source identity
 
@@ -285,6 +285,8 @@ Semantics:
   pin/unpin/mute/unmute collapsed into `update-tabs` behind CLI verbs.
 - Cross-window groups: create one same-titled group per window.
 - Listing: sidebar order by default, `--mru` for recency.
+- Compatibility: no version 0 translation; all components speak protocol
+  version 1 and update together.
 - MCP after `nostos serve`.
 
 ## Future

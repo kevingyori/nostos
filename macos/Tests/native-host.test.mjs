@@ -133,12 +133,12 @@ const snapshotPath = join(
   tmpdir(),
   `nostos-native-host-test-${process.pid}.sock`
 );
-const legacyPath = join(
+const earlyDataPath = join(
   tmpdir(),
-  `nostos-native-host-legacy-${process.pid}.sock`
+  `nostos-native-host-early-${process.pid}.sock`
 );
 await rm(snapshotPath, { force: true });
-await rm(legacyPath, { force: true });
+await rm(earlyDataPath, { force: true });
 
 try {
   const versioned = await startHost(snapshotPath, "versioned");
@@ -241,44 +241,38 @@ try {
     }
   }
 
-  const legacy = await startHost(legacyPath, "legacy");
+  const earlyData = await startHost(earlyDataPath, "early-data");
   try {
-    assert.deepEqual(await withTimeout(legacy.nativeMessages.next(), "host-ready"), {
-      type: "host-ready"
-    });
+    assert.deepEqual(
+      await withTimeout(earlyData.nativeMessages.next(), "host-ready"),
+      { type: "host-ready" }
+    );
 
-    const legacySnapshot = {
+    earlyData.sendToChrome({
       type: "tabs-snapshot",
+      sourceId: "source-1",
+      profileId: "profile-1",
+      revision: 1,
       generatedAt: 1,
       activeTabId: 7,
       tabs: []
-    };
-    legacy.sendToChrome(legacySnapshot);
+    });
 
-    const producerHello = await withTimeout(
-      legacy.appMessages.next(),
-      "legacy producer hello"
+    const exitCode = await withTimeout(
+      new Promise((resolve) => earlyData.child.once("exit", resolve)),
+      "early-data host exit"
     );
-    assert.equal(producerHello.type, "hello");
-    assert.equal(producerHello.role, "producer");
-    assert.deepEqual(producerHello.protocol, { min: 0, max: 0 });
-    assert.equal(typeof producerHello.source.sourceId, "string");
-    assert.equal(producerHello.source.profileId, undefined);
-    assert.deepEqual(
-      await withTimeout(legacy.appMessages.next(), "legacy snapshot"),
-      legacySnapshot
-    );
-
-    await legacy.close();
-    assert.equal(legacy.child.exitCode, 0, legacy.getStderr());
+    assert.equal(exitCode, 1);
+    assert.match(earlyData.getStderr(), /before its hello/);
   } finally {
-    if (legacy.child.exitCode === null) {
-      legacy.child.kill();
+    if (earlyData.child.exitCode === null) {
+      earlyData.child.kill();
     }
+    await earlyData.close();
   }
 
   console.log("Bundled native host integration test passed.");
 } finally {
   await rm(snapshotPath, { force: true });
-  await rm(legacyPath, { force: true });
+  await rm(earlyDataPath, { force: true });
 }

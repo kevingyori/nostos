@@ -2,11 +2,9 @@ import { randomUUID } from "node:crypto";
 import { createConnection, type Socket } from "node:net";
 import {
   BoundedLineQueue,
-  CLIENT_PROTOCOL,
   encodeJsonLine,
   encodeNativeMessage,
   isActivateTab,
-  isActivationResult,
   isCommandResult,
   isHello,
   isHelloResult,
@@ -18,6 +16,7 @@ import {
   negotiateVersion,
   NOSTOS_VERSION,
   PROTOCOL_LIMITS,
+  PROTOCOL_RANGE,
   protocolError,
   type Hello,
   type ProtocolError,
@@ -28,7 +27,6 @@ import {
 import { getConsumerSocketPaths } from "./socket-path.js";
 
 const RECONNECT_DELAY_MS = 250;
-const APP_HELLO_TIMEOUT_MS = 500;
 const HOST_CLIENT_NAME = "nostos-native-host";
 const HOST_INSTANCE_ID = randomUUID();
 
@@ -36,8 +34,6 @@ interface Producer {
   sourceId: string;
   profileId?: string;
   extensionVersion?: string;
-  version: number;
-  legacy: boolean;
 }
 
 interface AppConnection {
@@ -46,10 +42,7 @@ interface AppConnection {
   decoder: JsonLineDecoder | null;
   queue: BoundedLineQueue | null;
   draining: boolean;
-  helloState: "unknown" | "versioned" | "legacy";
-  version: number | null;
   producerHelloSent: boolean;
-  helloTimeout: NodeJS.Timeout | null;
   pending: Set<string>;
 }
 
@@ -63,10 +56,7 @@ const consumers = new Map<string, AppConnection>(
       decoder: null,
       queue: null,
       draining: false,
-      helloState: "unknown",
-      version: null,
       producerHelloSent: false,
-      helloTimeout: null,
       pending: new Set<string>()
     }
   ])
@@ -83,9 +73,6 @@ function exitWithError(message: string, error: unknown): never {
   for (const connection of consumers.values()) {
     if (connection.reconnectTimer) {
       clearTimeout(connection.reconnectTimer);
-    }
-    if (connection.helloTimeout) {
-      clearTimeout(connection.helloTimeout);
     }
     connection.socket?.destroy();
   }
@@ -115,8 +102,6 @@ function connectToConsumer(socketPath: string): void {
   connection.decoder = new JsonLineDecoder();
   connection.queue = new BoundedLineQueue();
   connection.draining = false;
-  connection.helloState = "unknown";
-  connection.version = null;
   connection.producerHelloSent = false;
   connection.pending.clear();
 
@@ -149,10 +134,6 @@ function connectToConsumer(socketPath: string): void {
     connection.queue = null;
     connection.decoder = null;
     connection.draining = false;
-    if (connection.helloTimeout) {
-      clearTimeout(connection.helloTimeout);
-      connection.helloTimeout = null;
-    }
     for (const requestId of connection.pending) {
       pendingCommands.delete(requestId);
     }
@@ -213,7 +194,7 @@ function producerSource(): {
     sourceId: string;
     profileId?: string;
     extensionVersion?: string;
-  } = { sourceId: producer?.sourceId ?? randomUUID() };
+  } = { sourceId: producer?.sourceId ?? "" };
   if (producer?.profileId !== undefined) {
     source.profileId = producer.profileId;
   }
@@ -224,11 +205,7 @@ function producerSource(): {
 }
 
 function sendProducerHello(connection: AppConnection): void {
-  if (
-    connection.producerHelloSent ||
-    !connection.socket ||
-    !producer
-  ) {
+  if (connection.producerHelloSent || !connection.socket || !producer) {
     return;
   }
   connection.producerHelloSent = true;
@@ -236,7 +213,7 @@ function sendProducerHello(connection: AppConnection): void {
   const hello: Hello = {
     type: "hello",
     role: "producer",
-    protocol: producer.legacy ? { min: 0, max: 0 } : CLIENT_PROTOCOL,
+    protocol: PROTOCOL_RANGE,
     client: {
       name: HOST_CLIENT_NAME,
       version: NOSTOS_VERSION,
@@ -247,15 +224,6 @@ function sendProducerHello(connection: AppConnection): void {
     commands: ["activate-tab"]
   };
   sendLine(connection, encodeJsonLine(hello), { priority: "urgent" });
-
-  connection.helloTimeout = setTimeout(() => {
-    connection.helloTimeout = null;
-    if (connection.helloState === "unknown") {
-      // An app that does not answer hello is speaking version 0.
-      connection.helloState = "legacy";
-    }
-  }, APP_HELLO_TIMEOUT_MS);
-  connection.helloTimeout.unref();
 }
 
 function replayState(connection: AppConnection): void {
@@ -281,31 +249,16 @@ function replayState(connection: AppConnection): void {
 
 function replyCommandError(
   connection: AppConnection,
-  requestId: string | undefined,
-  tabId: number,
+  requestId: string,
   sourceId: string,
-  command: string,
   error: ProtocolError
 ): void {
-  if (requestId === undefined) {
-    sendLine(
-      connection,
-      encodeJsonLine({
-        type: "activation-result",
-        tabId,
-        ok: false,
-        error: error.message
-      }),
-      { priority: "urgent" }
-    );
-    return;
-  }
   sendLine(
     connection,
     encodeJsonLine({
       type: "command-result",
       requestId,
-      command,
+      command: "activate-tab",
       sourceId,
       ok: false,
       error
@@ -320,16 +273,11 @@ function handleAppMessage(
   message: unknown
 ): void {
   if (isHelloResult(message)) {
-    if (connection.helloTimeout) {
-      clearTimeout(connection.helloTimeout);
-      connection.helloTimeout = null;
-    }
-    if (message.ok) {
-      connection.helloState = "versioned";
-      connection.version = message.version ?? null;
-    } else {
-      connection.helloState = "legacy";
-      connection.version = null;
+    if (!message.ok) {
+      console.error(
+        `Nostos app at ${socketPath} rejected the producer hello.`,
+        message.error
+      );
     }
     return;
   }
@@ -339,27 +287,16 @@ function handleAppMessage(
       replyCommandError(
         connection,
         message.requestId,
-        message.tabId,
-        message.sourceId ?? "",
-        "activate-tab",
-        protocolError(
-          "source-disconnected",
-          "Chrome is not connected.",
-          true
-        )
+        message.sourceId,
+        protocolError("source-disconnected", "Chrome is not connected.", true)
       );
       return;
     }
-    if (
-      message.sourceId !== undefined &&
-      message.sourceId !== producer.sourceId
-    ) {
+    if (message.sourceId !== producer.sourceId) {
       replyCommandError(
         connection,
         message.requestId,
-        message.tabId,
         message.sourceId,
-        "activate-tab",
         protocolError(
           "source-disconnected",
           `Source ${message.sourceId} is not owned by this host.`,
@@ -369,15 +306,12 @@ function handleAppMessage(
       return;
     }
     if (
-      message.requestId !== undefined &&
       connection.pending.size >= PROTOCOL_LIMITS.maxInFlightCommands
     ) {
       replyCommandError(
         connection,
         message.requestId,
-        message.tabId,
         producer.sourceId,
-        "activate-tab",
         protocolError(
           "too-many-commands",
           "Too many commands are already in flight.",
@@ -386,10 +320,8 @@ function handleAppMessage(
       );
       return;
     }
-    if (message.requestId !== undefined) {
-      connection.pending.add(message.requestId);
-      pendingCommands.set(message.requestId, connection);
-    }
+    connection.pending.add(message.requestId);
+    pendingCommands.set(message.requestId, connection);
     process.stdout.write(encodeNativeMessage(message));
     return;
   }
@@ -405,18 +337,7 @@ function handleChromeMessage(message: unknown): void {
       console.error("Nostos native host ignored a non-producer hello.");
       return;
     }
-    producer = {
-      sourceId: message.source?.sourceId ?? randomUUID(),
-      version: 1,
-      legacy: false,
-      ...(message.source?.profileId === undefined
-        ? {}
-        : { profileId: message.source.profileId }),
-      ...(message.source?.extensionVersion === undefined
-        ? {}
-        : { extensionVersion: message.source.extensionVersion })
-    };
-    const version = negotiateVersion(message.protocol, CLIENT_PROTOCOL);
+    const version = negotiateVersion(message.protocol, PROTOCOL_RANGE);
     if (version === null) {
       process.stdout.write(
         encodeNativeMessage({
@@ -424,13 +345,21 @@ function handleChromeMessage(message: unknown): void {
           ok: false,
           error: protocolError(
             "protocol-version-mismatch",
-            `The host supports protocol ${CLIENT_PROTOCOL.min}-${CLIENT_PROTOCOL.max}; the extension offered ${message.protocol.min}-${message.protocol.max}.`
+            `The host supports protocol ${PROTOCOL_RANGE.min}-${PROTOCOL_RANGE.max}; the extension offered ${message.protocol.min}-${message.protocol.max}.`
           )
         })
       );
       return;
     }
-    producer.version = version;
+    producer = {
+      sourceId: message.source?.sourceId ?? "",
+      ...(message.source?.profileId === undefined
+        ? {}
+        : { profileId: message.source.profileId }),
+      ...(message.source?.extensionVersion === undefined
+        ? {}
+        : { extensionVersion: message.source.extensionVersion })
+    };
     process.stdout.write(
       encodeNativeMessage({
         type: "hello-result",
@@ -441,34 +370,6 @@ function handleChromeMessage(message: unknown): void {
       })
     );
     announceProducer();
-    return;
-  }
-
-  if (
-    isTabsSnapshot(message) ||
-    isTabPreview(message) ||
-    isTabFavicon(message)
-  ) {
-    if (!producer) {
-      producer = {
-        sourceId: randomUUID(),
-        version: 0,
-        legacy: true
-      };
-      announceProducer();
-    }
-
-    let relay: unknown = message;
-    if (isTabsSnapshot(message)) {
-      latestSnapshot = message;
-      forgetStaleImages(message);
-      relay = message;
-    } else if (isTabPreview(message)) {
-      latestPreviews.set(message.tabId, message);
-    } else {
-      latestFavicons.set(message.tabId, message);
-    }
-    broadcast(relay);
     return;
   }
 
@@ -483,12 +384,31 @@ function handleChromeMessage(message: unknown): void {
     return;
   }
 
-  if (isActivationResult(message)) {
-    for (const connection of consumers.values()) {
-      sendLine(connection, encodeJsonLine(message), { priority: "urgent" });
+  if (
+    isTabsSnapshot(message) ||
+    isTabPreview(message) ||
+    isTabFavicon(message)
+  ) {
+    if (!producer) {
+      exitWithError(
+        "Nostos native host received data before the extension hello.",
+        new Error("Reload the Nostos extension so it speaks protocol version 1.")
+      );
     }
+
+    if (isTabsSnapshot(message)) {
+      latestSnapshot = message;
+      forgetStaleImages(message);
+    } else if (isTabPreview(message)) {
+      latestPreviews.set(message.tabId, message);
+    } else {
+      latestFavicons.set(message.tabId, message);
+    }
+    broadcast(message);
     return;
   }
+
+  console.error("Nostos native host ignored an unsupported Chrome message.");
 }
 
 function announceProducer(): void {

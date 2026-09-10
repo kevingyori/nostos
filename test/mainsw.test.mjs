@@ -160,6 +160,9 @@ test("service worker sends hello, MRU snapshots with identity, and command resul
     windows: {
       update(windowId, update) {
         updatedWindows.push([windowId, update]);
+        if (windowId === 2) {
+          return Promise.reject(new Error("Failed to focus window 2."));
+        }
         return Promise.resolve();
       },
       onCreated: event(),
@@ -194,7 +197,7 @@ test("service worker sends hello, MRU snapshots with identity, and command resul
   ]);
   assert.deepEqual(hello.commands, ["activate-tab"]);
 
-  // A protocol-version mismatch must be logged but keep legacy operation.
+  // A protocol-version mismatch must be logged clearly.
   const protocolErrors = [];
   const realConsoleError = console.error;
   console.error = (...args) => {
@@ -206,7 +209,7 @@ test("service worker sends hello, MRU snapshots with identity, and command resul
       ok: false,
       error: {
         code: "protocol-version-mismatch",
-        message: "Nostos supports protocol 0-1.",
+        message: "Nostos supports protocol 1; the client offered 2-2.",
         retryable: false
       }
     });
@@ -215,7 +218,7 @@ test("service worker sends hello, MRU snapshots with identity, and command resul
   }
   assert.ok(
     protocolErrors.some((args) =>
-      String(args[0]).includes("legacy-compatible")
+      String(args[0]).includes("protocol negotiation failed")
     ),
     "A version mismatch must be logged clearly."
   );
@@ -359,18 +362,63 @@ test("service worker sends hello, MRU snapshots with identity, and command resul
     }
   });
 
-  // Legacy commands without a requestId keep the activation-result shape.
-  portMessage.emit({ type: "activate-tab", tabId: 30 });
+  // Any other activation failure produces command-failed with the Chrome
+  // message.
+  portMessage.emit({
+    type: "activate-tab",
+    tabId: 20,
+    requestId: "req-window-failure"
+  });
   await waitFor(() =>
-    sent.some((message) => message.type === "activation-result")
+    commandResults(sent).some(
+      (message) => message.requestId === "req-window-failure"
+    )
+  );
+  assert.deepEqual(commandResults(sent).at(-1), {
+    type: "command-result",
+    requestId: "req-window-failure",
+    command: "activate-tab",
+    sourceId: firstSnapshot.sourceId,
+    ok: false,
+    error: {
+      code: "command-failed",
+      message: "Failed to focus window 2.",
+      retryable: false
+    }
+  });
+  assert.deepEqual(updatedTabs, [[30, { active: true }]]);
+
+  // Commands without a requestId are ignored with a clear warning: there is
+  // no legacy activation-result fallback.
+  const resultsBefore = commandResults(sent).length;
+  const warnings = [];
+  const realConsoleWarn = console.warn;
+  console.warn = (...args) => {
+    warnings.push(args);
+  };
+  try {
+    portMessage.emit({ type: "activate-tab", tabId: 30 });
+    await new Promise((resolve) => setTimeout(resolve, 150));
+  } finally {
+    console.warn = realConsoleWarn;
+  }
+  assert.ok(
+    warnings.some((args) => String(args[0]).includes("requestId")),
+    "A command without a requestId must log a clear warning."
+  );
+  assert.equal(
+    commandResults(sent).length,
+    resultsBefore,
+    "A command without a requestId must not produce a command-result."
   );
   assert.deepEqual(
-    sent.filter((message) => message.type === "activation-result").at(-1),
-    {
-      type: "activation-result",
-      tabId: 30,
-      ok: true
-    }
+    updatedTabs,
+    [[30, { active: true }]],
+    "A command without a requestId must be ignored, not executed."
+  );
+  assert.ok(
+    sent.every((message) => message.type !== "activation-result"),
+    "The legacy activation-result reply must never be sent."
   );
 });
 

@@ -301,33 +301,6 @@ test("native host rejects commands for another source", async () => {
   }
 });
 
-test("native host synthesizes identity for a legacy extension", async () => {
-  const directory = await mkdtemp(join(tmpdir(), "nostos-test-"));
-  const harness = await startHarness(directory, 1);
-  try {
-    assert.deepEqual(await harness.nextNativeMessage(), { type: "host-ready" });
-
-    const legacySnapshot = { ...SNAPSHOT };
-    delete (legacySnapshot as Record<string, unknown>).sourceId;
-    delete (legacySnapshot as Record<string, unknown>).profileId;
-    delete (legacySnapshot as Record<string, unknown>).revision;
-    harness.sendNative(legacySnapshot);
-
-    const hello = (await harness.nextClientMessage(0)) as {
-      type: string;
-      protocol: { min: number; max: number };
-      source: { sourceId: string; profileId?: string };
-    };
-    assert.equal(hello.type, "hello");
-    assert.deepEqual(hello.protocol, { min: 0, max: 0 });
-    assert.equal(typeof hello.source.sourceId, "string");
-    assert.equal(hello.source.profileId, undefined);
-    assert.deepEqual(await harness.nextClientMessage(0), legacySnapshot);
-  } finally {
-    await harness.close();
-  }
-});
-
 test("native host rejects incompatible producer protocol versions", async () => {
   const directory = await mkdtemp(join(tmpdir(), "nostos-test-"));
   const harness = await startHarness(directory, 1);

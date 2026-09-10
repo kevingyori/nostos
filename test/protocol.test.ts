@@ -1,9 +1,11 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  BoundedLineQueue,
   encodeNativeMessage,
   JsonLineDecoder,
-  NativeMessageDecoder
+  NativeMessageDecoder,
+  negotiateVersion
 } from "../src/protocol.js";
 
 test("native message decoder handles split and consecutive messages", () => {
@@ -60,4 +62,33 @@ test("json line decoder rejects oversized lines", () => {
     () => incomplete.push(Buffer.from("x".repeat(65))),
     /without a newline/
   );
+});
+
+test("negotiateVersion picks the highest common version", () => {
+  assert.equal(negotiateVersion({ min: 1, max: 1 }), 1);
+  assert.equal(negotiateVersion({ min: 0, max: 2 }, { min: 1, max: 1 }), 1);
+  assert.equal(negotiateVersion({ min: 2, max: 3 }), null);
+  assert.equal(negotiateVersion({ min: 0, max: 0 }, { min: 1, max: 1 }), null);
+});
+
+test("bounded line queue prioritizes urgent lines and coalesces keys", () => {
+  const queue = new BoundedLineQueue(64);
+  assert.equal(
+    queue.enqueue("snapshot-1\n", { coalesceKey: "snapshot" }),
+    "queued"
+  );
+  assert.equal(
+    queue.enqueue("snapshot-2\n", { coalesceKey: "snapshot" }),
+    "replaced"
+  );
+  assert.equal(queue.enqueue("command\n", { priority: "urgent" }), "queued");
+  assert.equal(queue.shift(), "command\n");
+  assert.equal(queue.shift(), "snapshot-2\n");
+  assert.equal(queue.shift(), undefined);
+});
+
+test("bounded line queue refuses overflow", () => {
+  const queue = new BoundedLineQueue(8);
+  assert.equal(queue.enqueue("12345678"), "queued");
+  assert.equal(queue.enqueue("x"), "overflow");
 });

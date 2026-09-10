@@ -1,8 +1,7 @@
 use serde::Deserialize;
 use serde_json::Value;
 
-/// The protocol version this CLI implements. Version 0 is the legacy
-/// unversioned message set; version 1 is the hello protocol.
+/// The protocol version this CLI implements: the version 1 hello protocol.
 pub const PROTOCOL_VERSION: u32 = 1;
 
 #[allow(dead_code)]
@@ -21,8 +20,9 @@ pub struct TabSummary {
     pub last_accessed: f64,
 }
 
-/// A tab snapshot. The identity fields are optional so snapshots from a
-/// version 0 app still parse.
+/// A tab snapshot. Version 1 snapshots always carry the identity fields.
+/// `sourceId` is parsed into an `Option` so a snapshot that lacks it can be
+/// reported as such instead of being discarded; every command needs it.
 #[allow(dead_code)]
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -31,16 +31,8 @@ pub struct Snapshot {
     pub active_tab_id: Option<i64>,
     pub tabs: Vec<TabSummary>,
     pub source_id: Option<String>,
-    pub profile_id: Option<String>,
-    pub revision: Option<i64>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ActivationResult {
-    pub tab_id: i64,
-    pub ok: bool,
-    pub error: Option<String>,
+    pub profile_id: String,
+    pub revision: i64,
 }
 
 #[allow(dead_code)]
@@ -72,13 +64,6 @@ pub struct ProtocolError {
 
 pub fn parse_snapshot(value: &Value) -> Option<Snapshot> {
     if message_type(value) != Some("tabs-snapshot") {
-        return None;
-    }
-    serde_json::from_value(value.clone()).ok()
-}
-
-pub fn parse_activation_result(value: &Value) -> Option<ActivationResult> {
-    if message_type(value) != Some("activation-result") {
         return None;
     }
     serde_json::from_value(value.clone()).ok()

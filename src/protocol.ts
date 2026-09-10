@@ -5,12 +5,10 @@ export const MAX_JSON_LINE_BYTES = 8 * 1024 * 1024;
 export const MAX_CONNECTION_QUEUE_BYTES = 16 * 1024 * 1024;
 export const MAX_IN_FLIGHT_COMMANDS = 64;
 
-// Version 1 is the hello protocol; version 0 is the legacy unversioned
-// message set kept for the release transition.
+// Version 1 is the hello protocol. The range exists for future evolution;
+// there is no version 0 translation.
 export const PROTOCOL_VERSION = 1;
-export const LEGACY_PROTOCOL_VERSION = 0;
-export const HUB_PROTOCOL = { min: LEGACY_PROTOCOL_VERSION, max: PROTOCOL_VERSION };
-export const CLIENT_PROTOCOL = { min: PROTOCOL_VERSION, max: PROTOCOL_VERSION };
+export const PROTOCOL_RANGE = { min: PROTOCOL_VERSION, max: PROTOCOL_VERSION };
 export const NOSTOS_VERSION = "4.6.0";
 
 export type MessagePriority = "urgent" | "normal";
@@ -78,9 +76,9 @@ export interface TabSummary {
 
 export interface TabsSnapshot {
   type: "tabs-snapshot";
-  sourceId?: string;
-  profileId?: string;
-  revision?: number;
+  sourceId: string;
+  profileId: string;
+  revision: number;
   generatedAt: number;
   activeTabId: number | null;
   tabs: TabSummary[];
@@ -88,16 +86,9 @@ export interface TabsSnapshot {
 
 export interface ActivateTab {
   type: "activate-tab";
-  requestId?: string;
-  sourceId?: string;
+  requestId: string;
+  sourceId: string;
   tabId: number;
-}
-
-export interface ActivationResult {
-  type: "activation-result";
-  tabId: number;
-  ok: boolean;
-  error?: string;
 }
 
 export interface CommandResult {
@@ -108,10 +99,6 @@ export interface CommandResult {
   ok: boolean;
   result?: unknown;
   error?: ProtocolError;
-}
-
-export interface CliHello {
-  type: "cli-hello";
 }
 
 export interface TabPreview {
@@ -131,7 +118,6 @@ export interface TabFavicon {
 export type ExtensionMessage =
   | Hello
   | TabsSnapshot
-  | ActivationResult
   | CommandResult
   | TabPreview
   | TabFavicon;
@@ -158,7 +144,7 @@ export function protocolError(
 
 export function negotiateVersion(
   remote: ProtocolRange,
-  local: ProtocolRange = HUB_PROTOCOL
+  local: ProtocolRange = PROTOCOL_RANGE
 ): number | null {
   const version = Math.min(remote.max, local.max);
   if (version < Math.max(remote.min, local.min)) {
@@ -403,9 +389,9 @@ export function isTabsSnapshot(message: unknown): message is TabsSnapshot {
   }
 
   return (
-    (message.sourceId === undefined || typeof message.sourceId === "string") &&
-    (message.profileId === undefined || typeof message.profileId === "string") &&
-    (message.revision === undefined || Number.isInteger(message.revision)) &&
+    typeof message.sourceId === "string" &&
+    typeof message.profileId === "string" &&
+    Number.isInteger(message.revision) &&
     typeof message.generatedAt === "number" &&
     (message.activeTabId === null ||
       Number.isInteger(message.activeTabId)) &&
@@ -414,26 +400,13 @@ export function isTabsSnapshot(message: unknown): message is TabsSnapshot {
   );
 }
 
-export function isActivationResult(
-  message: unknown
-): message is ActivationResult {
-  return (
-    isRecord(message) &&
-    message.type === "activation-result" &&
-    Number.isInteger(message.tabId) &&
-    typeof message.ok === "boolean" &&
-    (message.error === undefined || typeof message.error === "string")
-  );
-}
-
 export function isActivateTab(message: unknown): message is ActivateTab {
   return (
     isRecord(message) &&
     message.type === "activate-tab" &&
     Number.isInteger(message.tabId) &&
-    (message.requestId === undefined ||
-      typeof message.requestId === "string") &&
-    (message.sourceId === undefined || typeof message.sourceId === "string")
+    typeof message.requestId === "string" &&
+    typeof message.sourceId === "string"
   );
 }
 
@@ -449,10 +422,6 @@ export function isCommandResult(message: unknown): message is CommandResult {
     return false;
   }
   return message.ok || isProtocolError(message.error);
-}
-
-export function isCliHello(message: unknown): message is CliHello {
-  return isRecord(message) && message.type === "cli-hello";
 }
 
 export function isTabPreview(message: unknown): message is TabPreview {

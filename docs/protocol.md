@@ -30,13 +30,10 @@ Writes are serialized per connection and bounded:
 
 ## Versions
 
-- **Version 1** is the hello protocol in this document.
-- **Version 0** is the legacy unversioned message set (`cli-hello`,
-  `tabs-snapshot` without identity, `activate-tab` without `requestId`,
-  broadcast `activation-result`). It exists only for the transition where an
-  installed CLI, host, or extension lags the app. New components implement
-  version 1 and fall back to version 0 semantics when the peer negotiates 0 or
-  never sends a hello.
+All components speak version 1, the hello protocol in this document. The
+version range in `hello` exists only so protocol evolution can negotiate later;
+today every component sends `{ "min": 1, "max": 1 }`. There is no version 0
+translation: components update together.
 
 Hello exchanges negotiate the highest common version. A component announces
 the range it supports (`protocol: { min, max }`); the app answers with
@@ -47,20 +44,11 @@ and closes the connection.
 
 ## Handshake
 
-Every versioned connection starts with exactly one `hello` from the
-connecting side; the app answers with exactly one `hello-result`. The first
-message also identifies the peer when no hello is sent:
-
-| First message | Interpretation |
-| --- | --- |
-| `hello` | version 1+ peer; negotiate |
-| `cli-hello` | version 0 consumer |
-| `tabs-snapshot`, `tab-preview`, `tab-favicon` | version 0 producer |
-| `activate-tab`, `activation-result` | version 0 consumer |
-
-A version 0 producer gets a source identity assigned by the app (random
-`sourceId`, no `profileId`, app-managed `revision`). Messages it sends may
-omit identity fields; the app stamps them.
+Every connection starts with exactly one `hello` from the connecting side; the
+app answers with exactly one `hello-result`. A connection that sends anything
+else first is misconfigured: the app and the native hosts drop the message and
+close the connection, and hosts exit with a clear message. There is no other
+way to identify a peer.
 
 ### Consumer hello (CLI)
 
@@ -80,8 +68,7 @@ omit identity fields; the app stamps them.
 
 `receive` lists the push streams the client wants: `tabs-snapshot`,
 `tab-preview`, `tab-favicon`. Command results always go to the connection
-that sent the command, whether or not `command-result` is listed. Version 0
-consumers implicitly receive `tabs-snapshot` only.
+that sent the command, whether or not `command-result` is listed.
 
 ### Producer hello (extension via host)
 
@@ -111,9 +98,7 @@ to its host over native messaging, with `client.name = "nostos-extension"` and
 `client.instanceId = sourceId`; the host relays `source` to the app and
 answers the extension with its own `hello-result`, because the
 extension-to-host link is negotiated independently of the app. Hosts
-otherwise forward messages unchanged; the app translates legacy shapes. A
-version 0 extension never sends a hello; the host synthesizes
-`protocol: { min: 0, max: 0 }` and a random `sourceId`.
+otherwise forward messages unchanged.
 
 ### hello-result
 
@@ -137,7 +122,7 @@ Failure (flushed before close):
   "ok": false,
   "error": {
     "code": "protocol-version-mismatch",
-    "message": "Nostos supports protocol 0-1; the client offered 2-2.",
+    "message": "Nostos supports protocol 1; the client offered 2-2.",
     "retryable": false
   }
 }
@@ -239,23 +224,6 @@ Error codes used in phase 0:
 | `protocol-version-mismatch` | No common protocol version | no |
 
 The CLI converts errors to `nostos: <message>` on stderr and a nonzero exit.
-
-## Version 0 translation
-
-Translation lives in the app so hosts stay simple:
-
-- Version 0 consumer `activate-tab {tabId}`: the app resolves it against the
-  current source, generates a `requestId`, dispatches version 1 to a versioned
-  producer or legacy `activate-tab` to a version 0 producer, then replies
-  `activation-result {tabId, ok, error?}` to that connection only.
-- Version 0 producer `activation-result {tabId, ok, error?}`: the app matches
-  it to pending dispatch(es) by tab id and answers each origin in its own
-  protocol shape.
-- Version 1 consumer talking to a version 0 producer: the app dispatches
-  legacy `activate-tab` (no `requestId`) and maps the `activation-result`
-  back to `command-result`.
-- Version 0 consumer talking to a version 1 producer: the app dispatches
-  version 1 and maps the `command-result` back to `activation-result`.
 
 ## Commands
 

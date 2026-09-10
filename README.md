@@ -216,10 +216,9 @@ the CLI never talks to a native host directly.
 
 ### Message interface
 
-The full contract lives in [docs/protocol.md](docs/protocol.md). Version 1
-connections negotiate with a `hello`/`hello-result` exchange; a version 0 CLI
-or extension is recognized by its first message and translated by the app, so
-an installed component that lags the app keeps working.
+The full contract lives in [docs/protocol.md](docs/protocol.md). Connections
+negotiate protocol version 1 with a `hello`/`hello-result` exchange; a
+connection that does not start with a hello is rejected.
 
 Chrome sends complete snapshots, ordered most recently used first, tagged with
 the identity of the Chrome profile session that produced them:

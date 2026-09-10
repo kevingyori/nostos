@@ -15,12 +15,18 @@ private func expect(
     }
 }
 
+private let testSourceId = "test-source"
+private let testProfileId = "test-profile"
+
 private func snapshot(
     tabCount: Int,
     activeTabId: Int
 ) -> TabsSnapshot {
     TabsSnapshot(
         type: "tabs-snapshot",
+        sourceId: testSourceId,
+        profileId: testProfileId,
+        revision: 1,
         generatedAt: 1,
         activeTabId: activeTabId,
         tabs: (1...tabCount).map {
@@ -186,6 +192,9 @@ private func testRefreshKeepsSelection() throws {
     state.update(
         TabsSnapshot(
             type: "tabs-snapshot",
+            sourceId: testSourceId,
+            profileId: testProfileId,
+            revision: 2,
             generatedAt: 2,
             activeTabId: 1,
             tabs: [
@@ -210,6 +219,9 @@ private func testOpenSwitcherKeepsRenderedTabsStable() throws {
     var state = SwitcherState()
     let initialSnapshot = TabsSnapshot(
         type: "tabs-snapshot",
+        sourceId: testSourceId,
+        profileId: testProfileId,
+        revision: 1,
         generatedAt: 1,
         activeTabId: 1,
         tabs: [
@@ -225,6 +237,9 @@ private func testOpenSwitcherKeepsRenderedTabsStable() throws {
     state.update(
         TabsSnapshot(
             type: "tabs-snapshot",
+            sourceId: testSourceId,
+            profileId: testProfileId,
+            revision: 2,
             generatedAt: 2,
             activeTabId: 2,
             tabs: [
@@ -331,6 +346,9 @@ private func testPreviewStoreRetainsImageUntilReplacement() throws {
     )
     let updatingState = TabsSnapshot(
         type: "tabs-snapshot",
+        sourceId: testSourceId,
+        profileId: testProfileId,
+        revision: 2,
         generatedAt: 2,
         activeTabId: 1,
         tabs: [firstTab]
@@ -703,140 +721,6 @@ private func testBridgeRoutesResultsOnlyToOrigin() throws {
     )
 }
 
-private func testBridgeTranslatesLegacyProducers() throws {
-    let socketPath = "/tmp/nostos-swift-legacy-source-\(getpid()).sock"
-    defer {
-        try? FileManager.default.removeItem(atPath: socketPath)
-    }
-
-    let bridge = TabBridge(socketPath: socketPath)
-    var receivedSnapshot: TabsSnapshot?
-    bridge.onSnapshot = { receivedSnapshot = $0 }
-    try bridge.start()
-    defer { bridge.stop() }
-
-    let host = try connectClient(to: socketPath)
-    defer { Darwin.close(host) }
-    let legacySnapshot = snapshot(tabCount: 3, activeTabId: 1)
-    try sendMessage(legacySnapshot, to: host)
-    let enriched = try waitForSnapshot(receivedSnapshot)
-    guard let sourceId = enriched.sourceId else {
-        throw TestFailure(
-            description: "Bridge must assign a source id to legacy producers."
-        )
-    }
-    try expect(
-        enriched.tabs == legacySnapshot.tabs && enriched.revision == 1,
-        "Bridge must stamp revision and keep tabs for legacy snapshots."
-    )
-
-    let tool = try connectClient(to: socketPath)
-    defer { Darwin.close(tool) }
-    try sendMessage(consumerHello(), to: tool)
-    _ = try readMessage(HelloResultMessage.self, from: tool)
-    guard let replay = try readMessage(TabsSnapshot.self, from: tool) else {
-        throw TestFailure(description: "Bridge must replay legacy snapshots.")
-    }
-    try expect(
-        replay.sourceId == sourceId,
-        "Replayed snapshots must carry the synthesized source id."
-    )
-
-    try sendMessage(
-        ActivateTab(tabId: 2, requestId: "request-legacy", sourceId: sourceId),
-        to: tool
-    )
-    guard let forwarded = try readMessage(ActivateTab.self, from: host) else {
-        throw TestFailure(description: "Bridge must dispatch to legacy producers.")
-    }
-    try expect(
-        forwarded.tabId == 2 && forwarded.requestId == nil,
-        "Legacy producers must receive the legacy command shape."
-    )
-    try sendMessage(ActivationResult(tabId: 2, ok: true), to: host)
-    guard let result = try readMessage(CommandResult.self, from: tool) else {
-        throw TestFailure(
-            description: "Bridge must translate legacy results for modern consumers."
-        )
-    }
-    try expect(
-        result.requestId == "request-legacy" && result.ok,
-        "Translated results must correlate by the consumer request id."
-    )
-}
-
-private func testBridgeTranslatesLegacyConsumers() throws {
-    let socketPath = "/tmp/nostos-swift-legacy-tool-\(getpid()).sock"
-    defer {
-        try? FileManager.default.removeItem(atPath: socketPath)
-    }
-
-    let bridge = TabBridge(socketPath: socketPath)
-    try bridge.start()
-    defer { bridge.stop() }
-
-    let host = try connectClient(to: socketPath)
-    defer { Darwin.close(host) }
-    try sendMessage(producerHello(sourceId: "source-1"), to: host)
-    _ = try readMessage(HelloResultMessage.self, from: host)
-    try sendMessage(
-        TabsSnapshot(
-            type: "tabs-snapshot",
-            sourceId: "source-1",
-            profileId: "profile-1",
-            revision: 1,
-            generatedAt: 1,
-            activeTabId: 1,
-            tabs: [tab(id: 1, active: true), tab(id: 2)]
-        ),
-        to: host
-    )
-
-    let tool = try connectClient(to: socketPath)
-    defer { Darwin.close(tool) }
-    try sendLine(#"{"type":"cli-hello"}"#, to: tool)
-    guard try readMessage(TabsSnapshot.self, from: tool) != nil else {
-        throw TestFailure(
-            description: "Legacy consumers must receive the snapshot replay."
-        )
-    }
-
-    try sendLine(#"{"type":"activate-tab","tabId":2}"#, to: tool)
-    guard let forwarded = try readMessage(ActivateTab.self, from: host) else {
-        throw TestFailure(
-            description: "Bridge must translate legacy commands for modern producers."
-        )
-    }
-    try expect(
-        forwarded.tabId == 2
-            && forwarded.requestId != nil
-            && forwarded.sourceId == "source-1",
-        "Modern producers must receive the version 1 command shape."
-    )
-    try sendMessage(
-        CommandResult(
-            requestId: forwarded.requestId ?? "",
-            command: "activate-tab",
-            sourceId: "source-1",
-            ok: true,
-            result: .object([:])
-        ),
-        to: host
-    )
-    guard let result = try readMessage(
-        ActivationResult.self,
-        from: tool
-    ) else {
-        throw TestFailure(
-            description: "Legacy consumers must receive activation results."
-        )
-    }
-    try expect(
-        result.tabId == 2 && result.ok,
-        "Translated legacy results must match the requested tab."
-    )
-}
-
 private func testBridgeReportsUnknownOutcomes() throws {
     let socketPath = "/tmp/nostos-swift-unknown-\(getpid()).sock"
     defer {
@@ -913,6 +797,11 @@ private func testBridgeRoundTrip() throws {
 
     let descriptor = try connectClient(to: socketPath)
     defer { Darwin.close(descriptor) }
+    try sendMessage(producerHello(sourceId: testSourceId), to: descriptor)
+    guard try readMessage(HelloResultMessage.self, from: descriptor) != nil
+    else {
+        throw TestFailure(description: "Bridge must answer the producer hello.")
+    }
 
     let sentSnapshot = snapshot(tabCount: 3, activeTabId: 1)
     var snapshotData = try JSONEncoder().encode(sentSnapshot)
@@ -930,13 +819,8 @@ private func testBridgeRoundTrip() throws {
         RunLoop.main.run(until: Date().addingTimeInterval(0.01))
     }
     try expect(
-        receivedSnapshot?.tabs == sentSnapshot.tabs,
+        receivedSnapshot == sentSnapshot,
         "Bridge must decode snapshots from the native host."
-    )
-    try expect(
-        receivedSnapshot?.sourceId != nil
-            && receivedSnapshot?.revision == 1,
-        "Bridge must assign source identity to version 0 producers."
     )
 
     let preview = TabPreview(
@@ -1013,8 +897,9 @@ private func testBridgeRoundTrip() throws {
     try expect(
         responseObject?["type"] as? String == "activate-tab"
             && responseObject?["tabId"] as? Int == 2
-            && responseObject?["requestId"] == nil,
-        "Version 0 producers must receive the legacy activation shape."
+            && responseObject?["requestId"] != nil
+            && responseObject?["sourceId"] as? String == testSourceId,
+        "Activation requests must carry request and source identity."
     )
 }
 
@@ -1036,6 +921,11 @@ private func testBridgeAcceptsImagesBeforeFirstSnapshot() throws {
 
     let descriptor = try connectClient(to: socketPath)
     defer { Darwin.close(descriptor) }
+    try sendMessage(producerHello(sourceId: testSourceId), to: descriptor)
+    guard try readMessage(HelloResultMessage.self, from: descriptor) != nil
+    else {
+        throw TestFailure(description: "Bridge must answer the producer hello.")
+    }
 
     let messages = [
         try JSONEncoder().encode(
@@ -1081,8 +971,8 @@ private func testBridgeAcceptsImagesBeforeFirstSnapshot() throws {
         "Bridge must decode a snapshot from a reconnecting host."
     )
     try expect(
-        receivedSnapshot?.sourceId != nil,
-        "Bridge must stamp identity onto early legacy snapshots."
+        receivedSnapshot?.sourceId == testSourceId,
+        "Bridge must accept identity-bearing snapshots after a hello."
     )
     try expect(
         receivedPreview?.tabId == 1,
@@ -1168,8 +1058,6 @@ do {
     try testBridgeAcceptsImagesBeforeFirstSnapshot()
     try testBridgeServesV1ToolClients()
     try testBridgeRoutesResultsOnlyToOrigin()
-    try testBridgeTranslatesLegacyProducers()
-    try testBridgeTranslatesLegacyConsumers()
     try testBridgeReportsUnknownOutcomes()
     try testKeyboardRouting()
     print("Swift switcher model tests passed.")

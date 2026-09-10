@@ -8,13 +8,12 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 
 use crate::protocol::{
-    instance_id, parse_activation_result, parse_command_result, parse_hello_result, parse_snapshot,
-    request_id, CommandResult, HelloResult, ProtocolError, Snapshot, PROTOCOL_VERSION,
+    instance_id, parse_command_result, parse_hello_result, parse_snapshot, request_id,
+    CommandResult, HelloResult, ProtocolError, Snapshot, PROTOCOL_VERSION,
 };
 use crate::{CliError, Result};
 
 const CONNECT_RETRY_MS: u64 = 50;
-const HELLO_GRACE_MS: u64 = 250;
 const MAX_JSON_LINE_BYTES: usize = 8 * 1024 * 1024;
 const READ_CHUNK_BYTES: usize = 64 * 1024;
 
@@ -26,7 +25,6 @@ pub struct ConnectedSnapshot {
 pub struct Bridge {
     connection: HostConnection,
     snapshot: Option<ConnectedSnapshot>,
-    version: u32,
 }
 
 impl Bridge {
@@ -60,7 +58,6 @@ impl Bridge {
         let mut bridge = Bridge {
             connection: spawn_reader(stream),
             snapshot: None,
-            version: 0,
         };
         bridge.connection.send(&serde_json::json!({
             "type": "hello",
@@ -77,20 +74,20 @@ impl Bridge {
         Ok(bridge)
     }
 
-    /// Waits for the app's `hello-result`. An app that never answers is
-    /// speaking version 0 and only replies to `cli-hello`.
+    /// Waits for the app's `hello-result` on the normal command timeout. The
+    /// app must answer the handshake; there is no fallback for an app that
+    /// does not.
     fn negotiate(&mut self, timeout: Duration) -> Result<()> {
-        let deadline = Instant::now() + hello_grace(timeout);
+        let deadline = Instant::now() + timeout;
         loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
-                break;
+                return Err(handshake_timeout());
             }
             match self.connection.messages.recv_timeout(remaining) {
                 Ok(Incoming::Message(value)) => {
                     if let Some(result) = parse_hello_result(&value) {
                         if result.ok {
-                            self.version = result.version.unwrap_or(0);
                             return Ok(());
                         }
                         return Err(hello_failed(&result));
@@ -100,13 +97,10 @@ impl Bridge {
                     }
                 }
                 Ok(Incoming::Error(error)) => return Err(CliError::new(error)),
-                Err(RecvTimeoutError::Timeout) => break,
+                Err(RecvTimeoutError::Timeout) => return Err(handshake_timeout()),
                 Err(RecvTimeoutError::Disconnected) => return Err(app_disconnected()),
             }
         }
-        self.connection
-            .send(&serde_json::json!({ "type": "cli-hello" }))?;
-        Ok(())
     }
 
     pub fn wait_for_snapshot(&mut self, timeout: Duration) -> Result<&ConnectedSnapshot> {
@@ -134,19 +128,13 @@ impl Bridge {
         let source_id = self
             .snapshot
             .as_ref()
-            .and_then(|snapshot| snapshot.parsed.source_id.clone());
-        match source_id {
-            Some(source_id) if self.version >= PROTOCOL_VERSION => {
-                self.activate_versioned(&source_id, tab_id, timeout)
-            }
-            // A version 0 app, or a snapshot without a sourceId, only
-            // understands the legacy activation exchange.
-            _ => self.activate_legacy(tab_id, timeout),
-        }
-    }
-
-    /// Version 1: the result is a `command-result` matched by `requestId`.
-    fn activate_versioned(&mut self, source_id: &str, tab_id: i64, timeout: Duration) -> Result<()> {
+            .and_then(|snapshot| snapshot.parsed.source_id.clone())
+            .ok_or_else(|| {
+                CliError::new(
+                    "The Nostos app sent a snapshot without a source id. \
+                     Open or update the Nostos app and try again.",
+                )
+            })?;
         let request_id = request_id();
         let deadline = Instant::now() + timeout;
         self.connection.send(&serde_json::json!({
@@ -188,39 +176,6 @@ impl Bridge {
                         "The Nostos app disconnected after the switch was sent",
                     ));
                 }
-            }
-        }
-    }
-
-    /// Version 0: the app broadcasts an `activation-result` for the tab.
-    fn activate_legacy(&mut self, tab_id: i64, timeout: Duration) -> Result<()> {
-        let deadline = Instant::now() + timeout;
-        self.connection
-            .send(&serde_json::json!({ "type": "activate-tab", "tabId": tab_id }))?;
-        loop {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                return Err(no_answer());
-            }
-            match self.connection.messages.recv_timeout(remaining) {
-                Ok(Incoming::Message(value)) => {
-                    if let Some(result) = parse_activation_result(&value) {
-                        if result.tab_id == tab_id {
-                            if result.ok {
-                                return Ok(());
-                            }
-                            return Err(CliError::new(format!(
-                                "Chrome could not switch tabs: {}",
-                                result
-                                    .error
-                                    .unwrap_or_else(|| "unknown error".to_string())
-                            )));
-                        }
-                    }
-                }
-                Ok(Incoming::Error(error)) => return Err(CliError::new(error)),
-                Err(RecvTimeoutError::Timeout) => return Err(no_answer()),
-                Err(RecvTimeoutError::Disconnected) => return Err(app_disconnected()),
             }
         }
     }
@@ -339,25 +294,23 @@ fn spawn_reader(stream: UnixStream) -> HostConnection {
     HostConnection { writer, messages }
 }
 
-/// The app only gets a short window to answer the hello before the CLI
-/// downgrades, and never more than a quarter of the command timeout.
-fn hello_grace(timeout: Duration) -> Duration {
-    let quarter = timeout / 4;
-    let maximum = Duration::from_millis(HELLO_GRACE_MS);
-    if quarter > maximum {
-        maximum
-    } else {
-        quarter
-    }
+fn handshake_timeout() -> CliError {
+    CliError::new(
+        "Nostos did not answer the protocol handshake. \
+         Open or update the Nostos app and try again.",
+    )
 }
 
 fn hello_failed(result: &HelloResult) -> CliError {
+    let guidance = "Open or update the Nostos app and try again.";
     match &result.error {
         Some(error) => CliError::new(format!(
-            "Nostos could not negotiate a protocol version: {}",
+            "Nostos could not negotiate a protocol version: {}. {guidance}",
             describe_error(error)
         )),
-        None => CliError::new("Nostos could not negotiate a protocol version."),
+        None => CliError::new(format!(
+            "Nostos could not negotiate a protocol version. {guidance}"
+        )),
     }
 }
 
@@ -393,10 +346,6 @@ fn chrome_not_connected() -> CliError {
 
 fn app_disconnected() -> CliError {
     CliError::new("The Nostos app closed the connection.")
-}
-
-fn no_answer() -> CliError {
-    CliError::new("Chrome did not answer the switch request. Is the extension still running?")
 }
 
 fn outcome_unknown(reason: &str) -> CliError {

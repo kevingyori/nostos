@@ -451,39 +451,33 @@ async function scheduleCurrentTabCapture() {
   }
 }
 
-function replyCommandResult(port, command, ok, error) {
-  try {
-    if (typeof command.requestId === "string") {
-      const response = {
-        type: "command-result",
-        requestId: command.requestId,
-        command: "activate-tab",
-        sourceId,
-        ok
-      };
-      if (ok) {
-        response.result = {};
-      } else {
-        response.error = error;
-      }
-      port.postMessage(response);
-      return;
-    }
+function warnMissingRequestId(command) {
+  console.warn(
+    "Nostos ignored a command without a requestId; version 1 commands always carry one.",
+    command
+  );
+}
 
+function replyCommandResult(port, command, ok, error) {
+  if (typeof command.requestId !== "string" || command.requestId === "") {
+    warnMissingRequestId(command);
+    return;
+  }
+
+  try {
+    const response = {
+      type: "command-result",
+      requestId: command.requestId,
+      command: "activate-tab",
+      sourceId,
+      ok
+    };
     if (ok) {
-      port.postMessage({
-        type: "activation-result",
-        tabId: command.tabId,
-        ok: true
-      });
-      return;
+      response.result = {};
+    } else {
+      response.error = error;
     }
-    port.postMessage({
-      type: "activation-result",
-      tabId: command.tabId,
-      ok: false,
-      error: error.message
-    });
+    port.postMessage(response);
   } catch (postError) {
     console.error("Nostos could not send a command result.", postError);
   }
@@ -500,7 +494,7 @@ async function activateTab(port, command) {
     const message = error instanceof Error ? error.message : String(error);
     console.error(`Nostos could not activate tab ${tabId}.`, error);
     replyCommandResult(port, command, false, {
-      code: /no tab with id/i.test(message) ? "tab-not-found" : "invalid-message",
+      code: /no tab with id/i.test(message) ? "tab-not-found" : "command-failed",
       message,
       retryable: false
     });
@@ -552,7 +546,7 @@ function handleNativeMessage(port, message) {
 
     negotiatedProtocolVersion = null;
     console.error(
-      "Nostos protocol negotiation failed; continuing in legacy-compatible mode.",
+      "Nostos protocol negotiation failed; the native host will close the connection.",
       message.error
     );
     return;
@@ -579,6 +573,11 @@ function handleNativeMessage(port, message) {
   }
 
   if (message?.type !== "activate-tab" || !Number.isInteger(message.tabId)) {
+    return;
+  }
+
+  if (typeof message.requestId !== "string" || message.requestId === "") {
+    warnMissingRequestId(message);
     return;
   }
 

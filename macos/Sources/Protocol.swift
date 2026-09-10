@@ -1,12 +1,9 @@
 import Foundation
 
 /// Wire contract shared with `docs/protocol.md`. Version 1 is the hello
-/// protocol; version 0 is the legacy unversioned message set.
+/// protocol; components update together and there is no version 0 translation.
 enum ProtocolVersion {
     static let current = 1
-    static let legacy = 0
-    static let hubMin = 0
-    static let hubMax = 1
     static let maxLineBytes = 8 * 1024 * 1024
     static let maxConnectionQueueBytes = 16 * 1024 * 1024
     static let maxInFlightCommands = 64
@@ -117,13 +114,9 @@ struct HelloResultMessage: Codable, Equatable {
     }
 }
 
-func negotiateProtocolVersion(
-    _ range: ProtocolRange,
-    min: Int = ProtocolVersion.hubMin,
-    max: Int = ProtocolVersion.hubMax
-) -> Int? {
-    let version = Swift.min(range.max, max)
-    if version < Swift.max(range.min, min) {
+func negotiateProtocolVersion(_ range: ProtocolRange) -> Int? {
+    let version = Swift.min(range.max, ProtocolVersion.current)
+    if version < Swift.max(range.min, ProtocolVersion.current) {
         return nil
     }
     return version
@@ -209,18 +202,18 @@ struct TabSummary: Codable, Equatable, Identifiable {
 
 struct TabsSnapshot: Codable, Equatable {
     let type: String
-    var sourceId: String?
-    var profileId: String?
-    var revision: Int?
+    let sourceId: String
+    let profileId: String?
+    let revision: Int
     let generatedAt: Double
     let activeTabId: Int?
     let tabs: [TabSummary]
 
     init(
         type: String,
-        sourceId: String? = nil,
+        sourceId: String,
         profileId: String? = nil,
-        revision: Int? = nil,
+        revision: Int,
         generatedAt: Double,
         activeTabId: Int?,
         tabs: [TabSummary]
@@ -237,29 +230,15 @@ struct TabsSnapshot: Codable, Equatable {
 
 struct ActivateTab: Codable, Equatable {
     let type: String
-    let requestId: String?
-    let sourceId: String?
+    let requestId: String
+    let sourceId: String
     let tabId: Int
 
-    init(tabId: Int, requestId: String? = nil, sourceId: String? = nil) {
+    init(tabId: Int, requestId: String, sourceId: String) {
         type = "activate-tab"
         self.requestId = requestId
         self.sourceId = sourceId
         self.tabId = tabId
-    }
-}
-
-struct ActivationResult: Codable, Equatable {
-    let type: String
-    let tabId: Int
-    let ok: Bool
-    let error: String?
-
-    init(tabId: Int, ok: Bool, error: String? = nil) {
-        type = "activation-result"
-        self.tabId = tabId
-        self.ok = ok
-        self.error = error
     }
 }
 

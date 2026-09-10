@@ -6,7 +6,6 @@ private let maxHostMessageBytes = 1024 * 1024
 private let maxLineBytes = 8 * 1024 * 1024
 private let maxQueueBytes = 16 * 1024 * 1024
 private let protocolVersion = 1
-private let legacyProtocolVersion = 0
 private let maxInFlightCommands = 64
 private let hostVersion =
     (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String)
@@ -27,6 +26,7 @@ private enum NativeHostError: LocalizedError {
     case connectionTimedOut
     case invalidMessageLength(Int)
     case pathTooLong
+    case protocolViolation(String)
     case queueOverflow
     case systemCall(String, Int32)
 
@@ -44,6 +44,8 @@ private enum NativeHostError: LocalizedError {
             return "Message length \(length) is outside the allowed range."
         case .pathTooLong:
             return "The Nostos socket path is too long."
+        case let .protocolViolation(message):
+            return message
         case .queueOverflow:
             return "The Nostos native host output queue overflowed."
         case let .systemCall(name, code):
@@ -133,7 +135,6 @@ private final class NativeMessagingBridge {
     private let toChrome = OutputQueue()
     private let toApp = OutputQueue()
     private var source: [String: Any]?
-    private var producerProtocol = (min: protocolVersion, max: protocolVersion)
     private var producerAnnounced = false
     private var extensionHelloSeen = false
 
@@ -337,24 +338,25 @@ private final class NativeMessagingBridge {
     }
 
     private func handleChromePayload(_ payload: Data) throws {
-        if let object = try? JSONSerialization.jsonObject(with: payload)
-            as? [String: Any],
-           let type = object["type"] as? String {
-            if type == "hello" && !extensionHelloSeen {
-                try handleExtensionHello(object)
+        let object = try? JSONSerialization.jsonObject(with: payload)
+            as? [String: Any]
+        if let type = object?["type"] as? String, type == "hello" {
+            if extensionHelloSeen {
+                FileHandle.standardError.write(
+                    Data("Nostos native host ignored a second extension hello.\n".utf8)
+                )
                 return
             }
-            if source == nil {
-                synthesizeLegacySource()
-            }
-            try forwardToApp(payload, object: object)
+            try handleExtensionHello(object ?? [:])
             return
         }
 
-        if source == nil {
-            synthesizeLegacySource()
+        guard source != nil else {
+            throw NativeHostError.protocolViolation(
+                "The extension sent data before its hello; reload the Nostos extension."
+            )
         }
-        try forwardToApp(payload, object: nil)
+        try forwardToApp(payload, object: object)
     }
 
     private func handleExtensionHello(_ message: [String: Any]) throws {
@@ -396,8 +398,7 @@ private final class NativeMessagingBridge {
 
         extensionHelloSeen = true
         self.source = source
-        producerProtocol = (min: version, max: version)
-        announceProducerIfNeeded()
+        announceProducer()
         enqueueToChrome(
             jsonData([
                 "type": "hello-result",
@@ -425,13 +426,7 @@ private final class NativeMessagingBridge {
         ]
     }
 
-    private func synthesizeLegacySource() {
-        source = ["sourceId": UUID().uuidString]
-        producerProtocol = (min: legacyProtocolVersion, max: legacyProtocolVersion)
-        announceProducerIfNeeded()
-    }
-
-    private func announceProducerIfNeeded() {
+    private func announceProducer() {
         guard !producerAnnounced, let source else {
             return
         }
@@ -439,7 +434,7 @@ private final class NativeMessagingBridge {
         let hello: [String: Any] = [
             "type": "hello",
             "role": "producer",
-            "protocol": ["min": producerProtocol.min, "max": producerProtocol.max],
+            "protocol": ["min": protocolVersion, "max": protocolVersion],
             "client": [
                 "name": "nostos-native-host",
                 "version": hostVersion,
@@ -469,7 +464,7 @@ private final class NativeMessagingBridge {
         case "tab-favicon":
             let tabId = object?["tabId"] as? Int ?? -1
             coalesced = (false, "favicon:\(tabId)")
-        case "command-result", "activation-result":
+        case "command-result":
             coalesced = (true, nil)
         default:
             coalesced = (false, nil)
