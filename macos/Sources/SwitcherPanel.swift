@@ -51,6 +51,7 @@ final class SwitcherPanel: NSPanel {
 
     func show(state: SwitcherState) {
         updateLayout(state: state)
+        model.armHover(at: NSEvent.mouseLocation)
         orderFrontRegardless()
     }
 
@@ -110,6 +111,7 @@ private final class SwitcherPanelModel: ObservableObject {
     private let previewStore = PreviewImageStore()
     private let faviconStore = FaviconImageStore()
     private var hoveredTabId: Int?
+    private var hoverGate = PointerHoverGate()
     var onHoverTab: ((Int) -> Void)?
     var onActivateTab: ((Int) -> Void)?
 
@@ -156,16 +158,27 @@ private final class SwitcherPanelModel: ObservableObject {
         faviconStore.image(for: tab)
     }
 
-    func hover(tabId: Int, isHovering: Bool) {
-        if isHovering {
-            hoveredTabId = tabId
-            onHoverTab?(tabId)
-            DispatchQueue.main.async { [weak self] in
-                if self?.hoveredTabId == tabId {
-                    NSCursor.pointingHand.set()
-                }
+    func armHover(at location: CGPoint) {
+        hoverGate.arm(at: location)
+    }
+
+    func hover(tabId: Int, at location: CGPoint) {
+        guard hoverGate.allowsHover(at: location),
+              hoveredTabId != tabId else {
+            return
+        }
+
+        hoveredTabId = tabId
+        onHoverTab?(tabId)
+        DispatchQueue.main.async { [weak self] in
+            if self?.hoveredTabId == tabId {
+                NSCursor.pointingHand.set()
             }
-        } else if hoveredTabId == tabId {
+        }
+    }
+
+    func hoverEnded(tabId: Int) {
+        if hoveredTabId == tabId {
             resetPointer()
         }
     }
@@ -204,11 +217,16 @@ private struct SwitcherView: View {
                             )
                         }
                         .buttonStyle(.plain)
-                        .onHover { isHovering in
-                            model.hover(
-                                tabId: tab.id,
-                                isHovering: isHovering
-                            )
+                        .onContinuousHover { phase in
+                            switch phase {
+                            case .active:
+                                model.hover(
+                                    tabId: tab.id,
+                                    at: NSEvent.mouseLocation
+                                )
+                            case .ended:
+                                model.hoverEnded(tabId: tab.id)
+                            }
                         }
                         .accessibilityLabel(tab.title)
                         .accessibilityValue(

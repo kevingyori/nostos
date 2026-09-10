@@ -7,6 +7,7 @@ OUTPUT_PATH="$SCRIPT_DIR/.build/model-tests"
 mkdir -p "$(dirname -- "$OUTPUT_PATH")"
 swiftc \
     "$SCRIPT_DIR/Sources/Models.swift" \
+    "$SCRIPT_DIR/Sources/PointerHoverGate.swift" \
     "$SCRIPT_DIR/Sources/PreviewImageStore.swift" \
     "$SCRIPT_DIR/Sources/SwitcherLayout.swift" \
     "$SCRIPT_DIR/Sources/TabBridge.swift" \

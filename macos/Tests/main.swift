@@ -149,6 +149,34 @@ private func testPointerSelectionUsesKeyboardSelectionState() throws {
     )
 }
 
+private func testHoverRequiresPointerMovement() throws {
+    var gate = PointerHoverGate()
+    gate.arm(at: CGPoint(x: 100, y: 100))
+
+    try expect(
+        !gate.allowsHover(at: CGPoint(x: 100, y: 100)),
+        "A stationary pointer must not allow hover."
+    )
+    try expect(
+        !gate.allowsHover(at: CGPoint(x: 100.5, y: 100.5)),
+        "Pointer jitter below the threshold must not allow hover."
+    )
+    try expect(
+        gate.allowsHover(at: CGPoint(x: 102, y: 100)),
+        "Pointer movement must allow hover."
+    )
+    try expect(
+        gate.allowsHover(at: CGPoint(x: 100, y: 100)),
+        "Hover must stay enabled after the pointer has moved."
+    )
+
+    gate.arm(at: CGPoint(x: 200, y: 200))
+    try expect(
+        !gate.allowsHover(at: CGPoint(x: 200, y: 200)),
+        "Re-arming must require fresh pointer movement."
+    )
+}
+
 private func testRefreshKeepsSelection() throws {
     var state = SwitcherState()
     state.update(snapshot(tabCount: 3, activeTabId: 1))
@@ -570,6 +598,7 @@ do {
     try testOverflowUsesCenteredBalancedRows()
     try testNavigationWraps()
     try testPointerSelectionUsesKeyboardSelectionState()
+    try testHoverRequiresPointerMovement()
     try testRefreshKeepsSelection()
     try testOpenSwitcherKeepsRenderedTabsStable()
     try testPreviewFieldsDecode()
