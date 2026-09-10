@@ -138,14 +138,16 @@ recent tab never pays the capture cost.
 
 ## Development
 
-Requirements beyond macOS and Chrome: Node.js 20 or newer, and Swift 5.10 or
-newer from the Xcode Command Line Tools.
+Requirements beyond macOS and Chrome: Node.js 20 or newer, Swift 5.10 or
+newer from the Xcode Command Line Tools, and a Rust toolchain (`cargo`) for the
+CLI.
 
 ```sh
-npm install           # Node tooling for the CLI and tests
+npm install           # Node tooling for the native host and tests
+npm run build:cli     # writes cli/target/release/nostos
 npm run build:swift   # writes dist/Nostos.app
 npm run swift         # launches dist/Nostos.app, building it first if missing
-npm test              # Node and Swift test suites
+npm test              # Node, Rust, and Swift test suites
 ```
 
 `npm run swift` launches the existing bundle instead of rebuilding, so macOS
@@ -173,9 +175,9 @@ Reload the extension once after registering a development host.
 
 ### CLI
 
-The repository also ships a command-line client, which needs the Node
-development host above because the bundled Swift host only serves the menu-bar
-app:
+The repository also ships a command-line client written in Rust under `cli/`.
+It needs the Node development host above because the bundled Swift host only
+serves the menu-bar app:
 
 ```sh
 npm run cli -- list

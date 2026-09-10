@@ -1,4 +1,5 @@
 .DS_Store
 dist/
+cli/target/
 macos/.build/
 node_modules/

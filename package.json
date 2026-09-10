@@ -8,13 +8,15 @@
   },
   "scripts": {
     "build": "tsc -p tsconfig.json",
+    "build:cli": "cargo build --manifest-path cli/Cargo.toml --release --quiet",
     "build:swift": "sh macos/build-app.sh",
-    "cli": "npm run build --silent && node dist/src/cli.js",
+    "cli": "npm run build:cli --silent && cli/target/release/nostos",
     "install-host": "npm run build --silent && node dist/src/install-native-host.js",
     "swift": "sh macos/run-app.sh",
+    "test:cli": "cargo test --manifest-path cli/Cargo.toml --quiet",
     "test:swift": "sh macos/test.sh",
     "test:node": "npm run build --silent && node --test dist/test/*.test.js test/*.test.mjs",
-    "test": "npm run test:node && npm run test:swift"
+    "test": "npm run test:node && npm run test:cli && npm run test:swift"
   },
   "devDependencies": {
     "@types/node": "^24.0.0",
