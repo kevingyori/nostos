@@ -1,7 +1,8 @@
 # Agentic tab management plan
 
-Status: agreed, not yet implemented. All decisions are settled; this file is
-the reference for the work.
+Status: agreed. Phase 0 is implemented; see `protocol.md` for the negotiated
+wire contract. Phases 1-4 remain. All decisions are settled; this file is the
+reference for the work.
 
 ## Goal
 

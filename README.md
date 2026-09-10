@@ -216,11 +216,20 @@ the CLI never talks to a native host directly.
 
 ### Message interface
 
-Chrome sends complete snapshots, ordered most recently used first:
+The full contract lives in [docs/protocol.md](docs/protocol.md). Version 1
+connections negotiate with a `hello`/`hello-result` exchange; a version 0 CLI
+or extension is recognized by its first message and translated by the app, so
+an installed component that lags the app keeps working.
+
+Chrome sends complete snapshots, ordered most recently used first, tagged with
+the identity of the Chrome profile session that produced them:
 
 ```json
 {
   "type": "tabs-snapshot",
+  "sourceId": "9f21...",
+  "profileId": "5c3d...",
+  "revision": 7,
   "generatedAt": 0,
   "activeTabId": 123,
   "tabs": [
@@ -240,6 +249,8 @@ Chrome sends complete snapshots, ordered most recently used first:
 }
 ```
 
+`profileId` is stable for a Chrome profile, `sourceId` is new for every
+native-port session, and `revision` increases with every snapshot.
 `previewCapturedAt` is present only for tabs that already have a screenshot.
 
 Screenshot data is sent separately, and only when a preview changes:
@@ -265,19 +276,34 @@ local image data:
 }
 ```
 
-A CLI connection identifies itself with:
+A CLI connection starts with:
 
 ```json
-{ "type": "cli-hello" }
+{
+  "type": "hello",
+  "role": "cli",
+  "protocol": { "min": 1, "max": 1 },
+  "client": { "name": "nostos-cli", "version": "4.6.0", "instanceId": "01J..." },
+  "receive": ["tabs-snapshot"]
+}
 ```
 
-The app replies with its latest snapshot and relays `activation-result`
-messages to every CLI connection. The menu-bar app and the CLI request
-activation with:
+The app answers with `hello-result`, replays its latest snapshot, and sends
+commands to the profile source that produced it. Every command names that
+`sourceId`, and its result goes only to the connection that asked:
 
 ```json
-{ "type": "activate-tab", "tabId": 123 }
+{
+  "type": "command-result",
+  "requestId": "01J...",
+  "command": "activate-tab",
+  "sourceId": "9f21...",
+  "ok": true,
+  "result": {}
+}
 ```
+
+`nostos list --json` prints the snapshot with its identity fields as received.
 
 ## License
 

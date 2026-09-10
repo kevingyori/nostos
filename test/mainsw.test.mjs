@@ -15,7 +15,40 @@ function event() {
   };
 }
 
-test("service worker sends every tab in MRU order and activates requests", async () => {
+async function waitFor(predicate, timeoutMs = 2_000) {
+  const deadline = Date.now() + timeoutMs;
+  while (!predicate()) {
+    if (Date.now() > deadline) {
+      throw new Error("Timed out waiting for the service worker.");
+    }
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+}
+
+function createStorage() {
+  const values = new Map();
+  return {
+    values,
+    async get(key) {
+      return values.has(key) ? { [key]: values.get(key) } : {};
+    },
+    async set(items) {
+      for (const [key, value] of Object.entries(items)) {
+        values.set(key, value);
+      }
+    }
+  };
+}
+
+function snapshots(sent) {
+  return sent.filter((message) => message.type === "tabs-snapshot");
+}
+
+function commandResults(sent) {
+  return sent.filter((message) => message.type === "command-result");
+}
+
+test("service worker sends hello, MRU snapshots with identity, and command results", async () => {
   const previewDataUrl =
     `data:image/jpeg;base64,${"A".repeat(200_000)}`;
   const sent = [];
@@ -25,6 +58,7 @@ test("service worker sends every tab in MRU order and activates requests", async
   const onRemoved = event();
   const captures = [];
   const faviconRequests = [];
+  const storage = createStorage();
   const tabs = [
     {
       id: 10,
@@ -81,6 +115,9 @@ test("service worker sends every tab in MRU order and activates requests", async
       onStartup: event(),
       lastError: undefined
     },
+    storage: {
+      local: storage
+    },
     tabs: {
       query(query) {
         activeTabQueries += 1;
@@ -98,7 +135,10 @@ test("service worker sends every tab in MRU order and activates requests", async
         });
       },
       get(tabId) {
-        return Promise.resolve(tabs.find((tab) => tab.id === tabId));
+        const tab = tabs.find((candidate) => candidate.id === tabId);
+        return tab
+          ? Promise.resolve(tab)
+          : Promise.reject(new Error(`No tab with id: ${tabId}.`));
       },
       update(tabId, update) {
         updatedTabs.push([tabId, update]);
@@ -135,27 +175,74 @@ test("service worker sends every tab in MRU order and activates requests", async
   };
 
   await import(`../mainsw.js?test=${Date.now()}`);
-  portMessage.emit({ type: "host-ready" });
-  await new Promise((resolve) => setTimeout(resolve, 100));
+  await waitFor(() => sent.length > 0);
 
-  assert.equal(sent[0].type, "tabs-snapshot");
+  const hello = sent[0];
+  assert.equal(hello.type, "hello");
+  assert.equal(hello.role, "producer");
+  assert.deepEqual(hello.protocol, { min: 1, max: 1 });
+  assert.equal(hello.client.name, "nostos-extension");
+  assert.equal(hello.client.version, "4.6.0");
+  assert.equal(hello.client.instanceId, hello.source.sourceId);
+  assert.equal(hello.source.extensionVersion, "4.6.0");
+  assert.equal(typeof hello.source.profileId, "string");
+  assert.equal(storage.values.get("profileId"), hello.source.profileId);
+  assert.deepEqual(hello.publish, [
+    "tabs-snapshot",
+    "tab-preview",
+    "tab-favicon"
+  ]);
+  assert.deepEqual(hello.commands, ["activate-tab"]);
+
+  // A protocol-version mismatch must be logged but keep legacy operation.
+  const protocolErrors = [];
+  const realConsoleError = console.error;
+  console.error = (...args) => {
+    protocolErrors.push(args);
+  };
+  try {
+    portMessage.emit({
+      type: "hello-result",
+      ok: false,
+      error: {
+        code: "protocol-version-mismatch",
+        message: "Nostos supports protocol 0-1.",
+        retryable: false
+      }
+    });
+  } finally {
+    console.error = realConsoleError;
+  }
+  assert.ok(
+    protocolErrors.some((args) =>
+      String(args[0]).includes("legacy-compatible")
+    ),
+    "A version mismatch must be logged clearly."
+  );
+
+  portMessage.emit({ type: "host-ready" });
+  await waitFor(() => snapshots(sent).length > 0);
+
+  const firstSnapshot = snapshots(sent)[0];
+  assert.equal(firstSnapshot.sourceId, hello.source.sourceId);
+  assert.equal(firstSnapshot.profileId, hello.source.profileId);
+  assert.equal(firstSnapshot.revision, 1);
   assert.deepEqual(
-    sent[0].tabs.map((tab) => tab.id),
+    firstSnapshot.tabs.map((tab) => tab.id),
     [20, 30, 10]
   );
-  assert.equal(sent[0].tabs.length, 3);
+  assert.equal(firstSnapshot.tabs.length, 3);
 
-  await new Promise((resolve) => setTimeout(resolve, 800));
+  await waitFor(
+    () =>
+      typeof snapshots(sent).at(-1)?.tabs[0]?.previewCapturedAt === "number"
+  );
   assert.deepEqual(captures, [
     [2, { format: "jpeg", quality: 45 }]
   ]);
   assert.equal(
     sent.find((message) => message.type === "tab-preview").dataUrl,
     previewDataUrl
-  );
-  assert.equal(
-    typeof sent.at(-1).tabs[0].previewCapturedAt,
-    "number"
   );
 
   // Revisiting a tab whose preview is fresh must not capture again.
@@ -192,6 +279,21 @@ test("service worker sends every tab in MRU order and activates requests", async
     )
   );
 
+  const snapshotsBeforeBurst = snapshots(sent);
+  assert.deepEqual(
+    snapshotsBeforeBurst.map((message) => message.revision),
+    snapshotsBeforeBurst.map((_, index) => index + 1),
+    "Revisions must increment by one per snapshot."
+  );
+  assert.ok(
+    snapshotsBeforeBurst.every(
+      (message) =>
+        message.profileId === firstSnapshot.profileId
+        && message.sourceId === firstSnapshot.sourceId
+    ),
+    "Snapshots from one source must keep the same identity."
+  );
+
   sent.length = 0;
   for (let index = 0; index < 8; index += 1) {
     onActivated.emit({ tabId: 20, windowId: 2 });
@@ -221,10 +323,47 @@ test("service worker sends every tab in MRU order and activates requests", async
   );
   onRemoved.emit(20);
 
-  portMessage.emit({ type: "activate-tab", tabId: 30 });
-  await new Promise((resolve) => setTimeout(resolve, 0));
+  // Version 1 commands carry a requestId and get a correlated command-result.
+  portMessage.emit({ type: "activate-tab", tabId: 30, requestId: "req-30" });
+  await waitFor(() => commandResults(sent).length > 0);
   assert.deepEqual(updatedWindows, [[1, { focused: true }]]);
   assert.deepEqual(updatedTabs, [[30, { active: true }]]);
+  assert.deepEqual(commandResults(sent).at(-1), {
+    type: "command-result",
+    requestId: "req-30",
+    command: "activate-tab",
+    sourceId: firstSnapshot.sourceId,
+    ok: true,
+    result: {}
+  });
+
+  // Missing tabs produce structured tab-not-found errors.
+  portMessage.emit({
+    type: "activate-tab",
+    tabId: 999,
+    requestId: "req-missing"
+  });
+  await waitFor(() =>
+    commandResults(sent).some((message) => message.requestId === "req-missing")
+  );
+  assert.deepEqual(commandResults(sent).at(-1), {
+    type: "command-result",
+    requestId: "req-missing",
+    command: "activate-tab",
+    sourceId: firstSnapshot.sourceId,
+    ok: false,
+    error: {
+      code: "tab-not-found",
+      message: "No tab with id: 999.",
+      retryable: false
+    }
+  });
+
+  // Legacy commands without a requestId keep the activation-result shape.
+  portMessage.emit({ type: "activate-tab", tabId: 30 });
+  await waitFor(() =>
+    sent.some((message) => message.type === "activation-result")
+  );
   assert.deepEqual(
     sent.filter((message) => message.type === "activation-result").at(-1),
     {
@@ -232,5 +371,141 @@ test("service worker sends every tab in MRU order and activates requests", async
       tabId: 30,
       ok: true
     }
+  );
+});
+
+test("activate-tab commands run FIFO and reject more than 64 in flight", async () => {
+  const sent = [];
+  const portMessage = event();
+  const portDisconnect = event();
+  const storage = createStorage();
+  const pendingUpdates = [];
+  const updatedWindows = [];
+  const tab = {
+    id: 7,
+    windowId: 3,
+    index: 0,
+    active: true,
+    pinned: false,
+    title: "Only",
+    url: "https://only.example",
+    lastAccessed: 1
+  };
+
+  globalThis.chrome = {
+    runtime: {
+      getURL(path) {
+        return `chrome-extension://test${path}`;
+      },
+      connectNative() {
+        return {
+          postMessage(message) {
+            sent.push(message);
+          },
+          onMessage: portMessage,
+          onDisconnect: portDisconnect
+        };
+      },
+      onInstalled: event(),
+      onStartup: event(),
+      lastError: undefined
+    },
+    storage: {
+      local: storage
+    },
+    tabs: {
+      query() {
+        return Promise.resolve([]);
+      },
+      get(tabId) {
+        return tabId === tab.id
+          ? Promise.resolve(tab)
+          : Promise.reject(new Error(`No tab with id: ${tabId}.`));
+      },
+      update() {
+        return new Promise((resolve) => {
+          pendingUpdates.push(resolve);
+        });
+      },
+      captureVisibleTab() {
+        return new Promise(() => {});
+      },
+      onActivated: event(),
+      onAttached: event(),
+      onCreated: event(),
+      onDetached: event(),
+      onMoved: event(),
+      onRemoved: event(),
+      onReplaced: event(),
+      onUpdated: event()
+    },
+    windows: {
+      update(windowId, update) {
+        updatedWindows.push([windowId, update]);
+        return Promise.resolve();
+      },
+      onCreated: event(),
+      onFocusChanged: event(),
+      onRemoved: event()
+    }
+  };
+
+  await import(`../mainsw.js?fifo=${Date.now()}`);
+  await waitFor(() => sent.some((message) => message.type === "hello"));
+
+  for (let index = 0; index < 64; index += 1) {
+    portMessage.emit({
+      type: "activate-tab",
+      tabId: tab.id,
+      requestId: `req-${index}`
+    });
+  }
+  portMessage.emit({
+    type: "activate-tab",
+    tabId: tab.id,
+    requestId: "req-overflow"
+  });
+
+  await waitFor(() =>
+    commandResults(sent).some(
+      (message) => message.requestId === "req-overflow"
+    )
+  );
+  const overflow = commandResults(sent).find(
+    (message) => message.requestId === "req-overflow"
+  );
+  assert.equal(overflow.ok, false);
+  assert.deepEqual(overflow.error, {
+    code: "too-many-commands",
+    message: "Too many commands are already in flight.",
+    retryable: true
+  });
+  await waitFor(() => pendingUpdates.length > 0);
+  assert.equal(
+    pendingUpdates.length,
+    1,
+    "Commands must execute one at a time."
+  );
+  assert.equal(updatedWindows.length, 1);
+
+  while (commandResults(sent).filter((message) => message.ok).length < 64) {
+    const resolve = pendingUpdates.shift();
+    if (resolve) {
+      resolve();
+    }
+    await new Promise((resolveTick) => setTimeout(resolveTick, 5));
+  }
+
+  assert.deepEqual(
+    commandResults(sent)
+      .filter((message) => message.ok)
+      .map((message) => message.requestId),
+    Array.from({ length: 64 }, (_, index) => `req-${index}`),
+    "Results must correlate with FIFO command submission order."
+  );
+  assert.equal(
+    commandResults(sent).length,
+    65,
+    "The overflow command must be rejected without being queued."
   );
 });

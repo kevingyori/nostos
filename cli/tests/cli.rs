@@ -67,12 +67,53 @@ struct AppClient {
 }
 
 impl AppClient {
+    /// The version 1 handshake: checks the CLI's `hello` and answers it with a
+    /// successful `hello-result` for version 1.
     fn expect_hello(&mut self) {
+        self.expect_hello_negotiating(1);
+    }
+
+    fn expect_hello_negotiating(&mut self, version: u64) {
+        let hello = self.next_message();
+        assert_eq!(hello["type"], "hello");
+        assert_eq!(hello["role"], "cli");
+        assert_eq!(hello["protocol"], json!({ "min": 1, "max": 1 }));
+        assert_eq!(hello["client"]["name"], "nostos-cli");
+        assert_eq!(hello["client"]["version"], env!("CARGO_PKG_VERSION"));
+        let instance_id = hello["client"]["instanceId"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(
+            instance_id.len() == "nostos-".len() + 32
+                && instance_id.starts_with("nostos-")
+                && instance_id["nostos-".len()..]
+                    .bytes()
+                    .all(|byte| byte.is_ascii_hexdigit()),
+            "unexpected instanceId: {hello}"
+        );
+        assert_eq!(hello["receive"], json!(["tabs-snapshot"]));
+        self.send(&json!({
+            "type": "hello-result",
+            "ok": true,
+            "version": version,
+            "hubVersion": "4.6.0",
+            "limits": { "maxLineBytes": 8388608, "maxInFlightCommands": 64 }
+        }));
+    }
+
+    /// An old app that cannot answer `hello`: reads it, then expects the CLI's
+    /// `cli-hello` fallback.
+    fn expect_legacy_handshake(&mut self) {
+        assert_eq!(self.next_message()["type"], "hello");
         assert_eq!(self.next_message(), json!({ "type": "cli-hello" }));
     }
 
     fn send(&mut self, message: &Value) {
         writeln!(self.stream, "{message}").unwrap();
+    }
+
+    fn send_bytes(&mut self, bytes: &[u8]) {
+        let _ = self.stream.write_all(bytes);
     }
 
     fn next_message(&mut self) -> Value {
@@ -142,6 +183,14 @@ fn snapshot() -> Value {
             }
         ]
     })
+}
+
+fn versioned_snapshot() -> Value {
+    let mut value = snapshot();
+    value["sourceId"] = json!("source-1");
+    value["profileId"] = json!("profile-1");
+    value["revision"] = json!(7);
+    value
 }
 
 #[test]
@@ -280,6 +329,178 @@ fn switch_reports_a_failed_activation() {
     let (code, _, stderr) = cli.wait();
     assert_eq!(code, 1);
     assert!(stderr.contains("No tab with id 5."), "{stderr}");
+}
+
+#[test]
+fn switch_uses_a_command_result_when_the_app_negotiates_version_one() {
+    let socket = TempSocket::new();
+    let app = FakeApp::start(&socket.path);
+    let cli = start_cli(&["switch", "2"], &socket.path, &[]);
+    let mut client = app.accept();
+    client.expect_hello();
+    client.send(&versioned_snapshot());
+
+    let request = client.next_message();
+    assert_eq!(request["type"], "activate-tab");
+    assert_eq!(request["sourceId"], "source-1");
+    assert_eq!(request["tabId"], 9);
+    let request_id = request["requestId"].as_str().unwrap().to_string();
+    assert_eq!(request_id.len(), 26, "not a ULID: {request}");
+    assert!(
+        request_id
+            .bytes()
+            .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit()),
+        "not a ULID: {request}"
+    );
+
+    // Snapshots keep flowing while the command is in flight.
+    let mut newer = versioned_snapshot();
+    newer["revision"] = json!(8);
+    client.send(&newer);
+    client.send(&json!({
+        "type": "command-result",
+        "requestId": request_id,
+        "command": "activate-tab",
+        "sourceId": "source-1",
+        "ok": true,
+        "result": {}
+    }));
+
+    let (code, stdout, stderr) = cli.wait();
+    assert_eq!(code, 0);
+    assert_eq!(stderr, "");
+    assert_eq!(stdout, "Switched to GitHub (github.com)\n");
+}
+
+#[test]
+fn switch_reports_a_failed_command_result() {
+    let socket = TempSocket::new();
+    let app = FakeApp::start(&socket.path);
+    let cli = start_cli(&["switch", "2"], &socket.path, &[]);
+    let mut client = app.accept();
+    client.expect_hello();
+    client.send(&versioned_snapshot());
+
+    let request = client.next_message();
+    client.send(&json!({
+        "type": "command-result",
+        "requestId": request["requestId"],
+        "command": "activate-tab",
+        "sourceId": "source-1",
+        "ok": false,
+        "error": {
+            "code": "tab-not-found",
+            "message": "No tab with id 9.",
+            "retryable": false
+        }
+    }));
+
+    let (code, stdout, stderr) = cli.wait();
+    assert_eq!(code, 1);
+    assert_eq!(stdout, "");
+    assert!(stderr.contains("No tab with id 9."), "{stderr}");
+    assert!(stderr.contains("tab-not-found"), "{stderr}");
+}
+
+#[test]
+fn version_zero_negotiation_keeps_legacy_activation() {
+    let socket = TempSocket::new();
+    let app = FakeApp::start(&socket.path);
+    let cli = start_cli(&["switch", "1"], &socket.path, &[]);
+    let mut client = app.accept();
+    client.expect_hello_negotiating(0);
+    client.send(&versioned_snapshot());
+
+    assert_eq!(
+        client.next_message(),
+        json!({ "type": "activate-tab", "tabId": 5 })
+    );
+    client.send(&json!({ "type": "activation-result", "tabId": 5, "ok": true }));
+
+    let (code, stdout, _) = cli.wait();
+    assert_eq!(code, 0);
+    assert_eq!(stdout, "Switched to Gmail (mail.google.com)\n");
+}
+
+#[test]
+fn switch_falls_back_to_the_legacy_protocol_when_hello_is_ignored() {
+    let socket = TempSocket::new();
+    let app = FakeApp::start(&socket.path);
+    let cli = start_cli(&["switch", "2"], &socket.path, &[]);
+    let mut client = app.accept();
+    client.expect_legacy_handshake();
+    client.send(&snapshot());
+
+    assert_eq!(
+        client.next_message(),
+        json!({ "type": "activate-tab", "tabId": 9 })
+    );
+    client.send(&json!({ "type": "activation-result", "tabId": 9, "ok": true }));
+
+    let (code, stdout, _) = cli.wait();
+    assert_eq!(code, 0);
+    assert_eq!(stdout, "Switched to GitHub (github.com)\n");
+}
+
+#[test]
+fn switch_reports_an_unknown_outcome_when_the_app_disconnects_after_dispatch() {
+    let socket = TempSocket::new();
+    let app = FakeApp::start(&socket.path);
+    let cli = start_cli(&["switch", "1"], &socket.path, &[]);
+    let mut client = app.accept();
+    client.expect_hello();
+    client.send(&versioned_snapshot());
+
+    let request = client.next_message();
+    assert_eq!(request["type"], "activate-tab");
+    drop(client);
+
+    let (code, stdout, stderr) = cli.wait();
+    assert_eq!(code, 1);
+    assert_eq!(stdout, "");
+    assert!(stderr.contains("outcome unknown"), "{stderr}");
+}
+
+#[test]
+fn hello_negotiation_failure_exits_with_the_error() {
+    let socket = TempSocket::new();
+    let app = FakeApp::start(&socket.path);
+    let cli = start_cli(&["list"], &socket.path, &[]);
+    let mut client = app.accept();
+    let hello = client.next_message();
+    assert_eq!(hello["type"], "hello");
+    client.send(&json!({
+        "type": "hello-result",
+        "ok": false,
+        "error": {
+            "code": "protocol-version-mismatch",
+            "message": "Nostos supports protocol 0-0; the client offered 1-1.",
+            "retryable": false
+        }
+    }));
+
+    let (code, stdout, stderr) = cli.wait();
+    assert_eq!(code, 1);
+    assert_eq!(stdout, "");
+    assert!(
+        stderr.contains("Nostos supports protocol 0-0"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn oversized_lines_fail_with_a_clear_error() {
+    let socket = TempSocket::new();
+    let app = FakeApp::start(&socket.path);
+    let cli = start_cli(&["list"], &socket.path, &[]);
+    let mut client = app.accept();
+    client.expect_hello();
+    client.send_bytes(&vec![b'x'; 8 * 1024 * 1024 + 1]);
+
+    let (code, stdout, stderr) = cli.wait();
+    assert_eq!(code, 1);
+    assert_eq!(stdout, "");
+    assert!(stderr.contains("maximum is 8388608"), "{stderr}");
 }
 
 #[test]

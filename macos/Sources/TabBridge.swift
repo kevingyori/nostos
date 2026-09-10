@@ -36,16 +36,42 @@ final class TabBridge {
         }
     }
 
+    private struct PendingCommand {
+        let originDescriptor: Int32?
+        let originRequestId: String?
+        let command: String
+        let sourceId: String
+        let tabId: Int
+    }
+
     private final class Client {
         let source: DispatchSourceRead
+        var writeSource: DispatchSourceWrite?
         var buffer = Data()
+        var pendingWrite: (data: Data, offset: Int)?
+        let queue = BoundedLineQueue()
         var latestSnapshot: TabsSnapshot?
         var updateSequence = 0
-        var isTool = false
+        var isConsumer = false
+        var isProducer = false
+        var isLegacy = false
+        var version: Int?
+        var receive = Set<String>()
+        var sourceId: String?
+        var profileId: String?
+        var revision = 0
+        var pendingCommandCount = 0
+        var closeAfterFlush = false
 
         init(source: DispatchSourceRead) {
             self.source = source
         }
+    }
+
+    private enum WriteOutcome {
+        case written(Int)
+        case wouldBlock
+        case failed
     }
 
     var onSnapshot: ((TabsSnapshot) -> Void)?
@@ -63,6 +89,11 @@ final class TabBridge {
     private var clients: [Int32: Client] = [:]
     private var sourceClientDescriptor: Int32?
     private var updateSequence = 0
+    private var pendingRequests: [String: PendingCommand] = [:]
+    private var pendingBySource: [String: Int] = [:]
+    private var lastRevisions: [String: Int] = [:]
+    private var latestPreviews: [Int: TabPreview] = [:]
+    private var latestFavicons: [Int: TabFavicon] = [:]
 
     init(
         socketPath: String = FileManager.default.homeDirectoryForCurrentUser
@@ -123,12 +154,7 @@ final class TabBridge {
 
     func activate(tabId: Int) {
         queue.async { [weak self] in
-            guard let self,
-                  let descriptor = self.sourceClientDescriptor,
-                  self.clients[descriptor] != nil else {
-                return
-            }
-            self.sendActivate(tabId: tabId, to: descriptor)
+            self?.dispatchActivation(tabId: tabId)
         }
     }
 
@@ -138,9 +164,12 @@ final class TabBridge {
             listenerSource = nil
             listenerDescriptor = -1
             for descriptor in clients.keys {
+                clients[descriptor]?.writeSource?.cancel()
                 clients[descriptor]?.source.cancel()
             }
             clients.removeAll()
+            pendingRequests.removeAll()
+            pendingBySource.removeAll()
             sourceClientDescriptor = nil
             unlink(socketPath)
         }
@@ -211,6 +240,10 @@ final class TabBridge {
             &noSignal,
             socklen_t(MemoryLayout<Int32>.size)
         )
+        let flags = fcntl(descriptor, F_GETFL, 0)
+        if flags >= 0 {
+            _ = fcntl(descriptor, F_SETFL, flags | O_NONBLOCK)
+        }
 
         let source = DispatchSource.makeReadSource(
             fileDescriptor: descriptor,
@@ -237,7 +270,7 @@ final class TabBridge {
             return
         }
         guard byteCount > 0 else {
-            if errno != EAGAIN && errno != EINTR {
+            if errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR {
                 disconnectClient(descriptor)
             }
             return
@@ -247,6 +280,10 @@ final class TabBridge {
             return
         }
         client.buffer.append(contentsOf: readBuffer.prefix(byteCount))
+        if client.buffer.count > ProtocolVersion.maxLineBytes {
+            disconnectClient(descriptor)
+            return
+        }
 
         var consumedThrough = client.buffer.startIndex
         while let newline = client.buffer[consumedThrough...]
@@ -254,75 +291,37 @@ final class TabBridge {
             let line = client.buffer[consumedThrough..<newline]
             consumedThrough = client.buffer.index(after: newline)
             guard !line.isEmpty,
-                  let message = try? decoder.decode(
-                   ClientMessage.self,
-                   from: line
-                  ) else {
+                  line.count <= ProtocolVersion.maxLineBytes else {
+                continue
+            }
+            guard let message = try? decoder.decode(
+                ClientMessage.self,
+                from: line
+            ) else {
                 continue
             }
 
             switch message {
+            case let .hello(hello):
+                handleHello(descriptor, hello)
             case let .snapshot(snapshot):
-                updateSequence += 1
-                client.latestSnapshot = snapshot
-                client.updateSequence = updateSequence
-                if sourceClientDescriptor == nil {
-                    sourceClientDescriptor = descriptor
-                    notifyConnectionChanged(true)
-                }
-                if sourceClientDescriptor == descriptor {
-                    notifySnapshot(snapshot)
-                    broadcast(snapshot: snapshot)
-                }
+                handleSnapshot(descriptor, snapshot)
             case let .preview(preview):
-                guard acceptsImages(from: descriptor),
-                      let image = decodePreviewImage(preview.dataUrl) else {
-                    continue
-                }
-                notifyPreview(
-                    TabPreviewImage(
-                        tabId: preview.tabId,
-                        capturedAt: preview.capturedAt,
-                        image: image
-                    )
-                )
+                handlePreview(descriptor, preview)
             case let .favicon(favicon):
-                guard acceptsImages(from: descriptor),
-                      let image = decodeDataUrlImage(
-                        favicon.dataUrl,
-                        maxPixelSize: Self.faviconMaxPixelSize
-                      ) else {
-                    continue
-                }
-                notifyFavicon(
-                    TabFaviconImage(
-                        tabId: favicon.tabId,
-                        pageUrl: favicon.pageUrl,
-                        image: image
-                    )
-                )
+                handleFavicon(descriptor, favicon)
             case .cliHello:
-                client.isTool = true
-                if let snapshot = latestSourceSnapshot() {
-                    send(snapshot: snapshot, to: descriptor)
-                }
+                client.isConsumer = true
+                client.isLegacy = true
+                client.receive = ["tabs-snapshot"]
+                replayState(to: descriptor)
             case let .activateTab(request):
-                if let source = sourceClientDescriptor,
-                   clients[source] != nil {
-                    sendActivate(tabId: request.tabId, to: source)
-                } else {
-                    send(
-                        activationResult: ActivationResult(
-                            tabId: request.tabId,
-                            ok: false,
-                            error: "Chrome is not connected."
-                        ),
-                        to: descriptor
-                    )
-                }
+                handleActivateTab(descriptor, request)
+            case let .commandResult(result):
+                completeCommand(result)
             case let .activationResult(result):
-                broadcast(activationResult: result)
-            case .ignored:
+                completeLegacyActivation(descriptor, result)
+            case .helloResult, .ignored:
                 continue
             }
         }
@@ -333,6 +332,164 @@ final class TabBridge {
         }
     }
 
+    private func handleHello(_ descriptor: Int32, _ hello: HelloMessage) {
+        guard let client = clients[descriptor],
+              !client.isConsumer,
+              !client.isProducer else {
+            return
+        }
+        guard let version = negotiateProtocolVersion(hello.protocolRange) else {
+            let failure = ProtocolFailure(
+                code: "protocol-version-mismatch",
+                message: "Nostos supports protocol \(ProtocolVersion.hubMin)-\(ProtocolVersion.hubMax); the client offered \(hello.protocolRange.min)-\(hello.protocolRange.max).",
+                retryable: false
+            )
+            send(
+                HelloResultMessage.failure(failure),
+                to: descriptor,
+                urgent: true
+            )
+            client.closeAfterFlush = true
+            flushClient(descriptor)
+            return
+        }
+
+        client.version = version
+        if hello.role == "producer" {
+            guard let source = hello.source, !source.sourceId.isEmpty else {
+                send(
+                    HelloResultMessage.failure(
+                        ProtocolFailure.invalidMessage(
+                            "A producer hello needs a source.sourceId."
+                        )
+                    ),
+                    to: descriptor,
+                    urgent: true
+                )
+                client.closeAfterFlush = true
+                flushClient(descriptor)
+                return
+            }
+            client.isProducer = true
+            client.isLegacy = version == ProtocolVersion.legacy
+            client.sourceId = source.sourceId
+            client.profileId = source.profileId
+            lastRevisions[source.sourceId] = 0
+        } else {
+            client.isConsumer = true
+            client.receive = Set(hello.receive ?? ["tabs-snapshot"])
+        }
+        send(
+            HelloResultMessage.success(version),
+            to: descriptor,
+            urgent: true
+        )
+        if client.isConsumer {
+            replayState(to: descriptor)
+        }
+    }
+
+    private func handleSnapshot(_ descriptor: Int32, _ raw: TabsSnapshot) {
+        guard let client = clients[descriptor] else {
+            return
+        }
+        guard ensureProducer(client, descriptor: descriptor) else {
+            return
+        }
+        var snapshot = raw
+        guard let sourceId = client.sourceId else {
+            return
+        }
+        if let incoming = snapshot.sourceId, incoming != sourceId {
+            return
+        }
+        snapshot.sourceId = sourceId
+        snapshot.profileId = client.profileId
+        if let revision = snapshot.revision {
+            guard revision > (lastRevisions[sourceId] ?? 0) else {
+                return
+            }
+            client.revision = revision
+        } else {
+            client.revision += 1
+            snapshot.revision = client.revision
+        }
+        lastRevisions[sourceId] = client.revision
+
+        updateSequence += 1
+        client.latestSnapshot = snapshot
+        client.updateSequence = updateSequence
+        if sourceClientDescriptor == nil {
+            sourceClientDescriptor = descriptor
+            notifyConnectionChanged(true)
+        }
+        if sourceClientDescriptor == descriptor {
+            notifySnapshot(snapshot)
+            trimImageCaches(for: snapshot)
+            broadcast(snapshot: snapshot)
+        }
+    }
+
+    private func handlePreview(_ descriptor: Int32, _ preview: TabPreview) {
+        guard let client = clients[descriptor],
+              acceptsImages(from: descriptor),
+              ensureProducer(client, descriptor: descriptor),
+              let previewImage = decodePreviewImage(preview.dataUrl) else {
+            return
+        }
+        latestPreviews[preview.tabId] = preview
+        notifyPreview(
+            TabPreviewImage(
+                tabId: preview.tabId,
+                capturedAt: preview.capturedAt,
+                image: previewImage
+            )
+        )
+        broadcast(preview: preview)
+    }
+
+    private func handleFavicon(_ descriptor: Int32, _ favicon: TabFavicon) {
+        guard let client = clients[descriptor],
+              acceptsImages(from: descriptor),
+              ensureProducer(client, descriptor: descriptor),
+              let faviconImage = decodeDataUrlImage(
+                favicon.dataUrl,
+                maxPixelSize: Self.faviconMaxPixelSize
+              ) else {
+            return
+        }
+        latestFavicons[favicon.tabId] = favicon
+        notifyFavicon(
+            TabFaviconImage(
+                tabId: favicon.tabId,
+                pageUrl: favicon.pageUrl,
+                image: faviconImage
+            )
+        )
+        broadcast(favicon: favicon)
+    }
+
+    /// A client that sends producer messages without a hello is a version 0
+    /// producer. The app assigns its source identity.
+    private func ensureProducer(
+        _ client: Client,
+        descriptor: Int32
+    ) -> Bool {
+        if client.isProducer {
+            return true
+        }
+        guard !client.isConsumer else {
+            return false
+        }
+        client.isProducer = true
+        client.isLegacy = true
+        client.version = ProtocolVersion.legacy
+        let sourceId = UUID().uuidString
+        client.sourceId = sourceId
+        lastRevisions[sourceId] = 0
+        return true
+    }
+
     // A reconnecting native host resends cached previews and favicons
     // before its first snapshot, so images may legitimately arrive from a
     // client that has not been claimed as the source yet.
@@ -340,9 +497,346 @@ final class TabBridge {
         sourceClientDescriptor == nil || sourceClientDescriptor == descriptor
     }
 
+    private func handleActivateTab(
+        _ descriptor: Int32,
+        _ request: ActivateTab
+    ) {
+        guard let client = clients[descriptor] else {
+            return
+        }
+        if !client.isConsumer && !client.isProducer {
+            client.isConsumer = true
+            client.isLegacy = true
+            client.receive = ["tabs-snapshot"]
+        }
+
+        if let originRequestId = request.requestId {
+            if pendingRequests[originRequestId] != nil {
+                reply(
+                    to: descriptor,
+                    request: request,
+                    failure: ProtocolFailure.invalidMessage(
+                        "requestId \(originRequestId) is already in flight."
+                    )
+                )
+                return
+            }
+            if client.pendingCommandCount >= ProtocolVersion.maxInFlightCommands {
+                reply(
+                    to: descriptor,
+                    request: request,
+                    failure: ProtocolFailure.tooManyCommands()
+                )
+                return
+            }
+        }
+
+        guard let sourceDescriptor = sourceClientDescriptor,
+              let source = clients[sourceDescriptor],
+              let sourceId = source.sourceId else {
+            reply(
+                to: descriptor,
+                request: request,
+                failure: ProtocolFailure.sourceDisconnected(
+                    "Chrome is not connected."
+                )
+            )
+            return
+        }
+        if let requestedSourceId = request.sourceId,
+           requestedSourceId != sourceId {
+            reply(
+                to: descriptor,
+                request: request,
+                failure: ProtocolFailure.sourceDisconnected(
+                    "Source \(requestedSourceId) is no longer connected."
+                )
+            )
+            return
+        }
+        if (pendingBySource[sourceId] ?? 0)
+            >= ProtocolVersion.maxInFlightCommands {
+            reply(
+                to: descriptor,
+                request: request,
+                failure: ProtocolFailure.tooManyCommands()
+            )
+            return
+        }
+
+        dispatch(
+            tabId: request.tabId,
+            origin: client,
+            originDescriptor: descriptor,
+            originRequestId: request.requestId,
+            source: source,
+            sourceDescriptor: sourceDescriptor,
+            sourceId: sourceId
+        )
+    }
+
+    private func dispatchActivation(tabId: Int) {
+        guard let sourceDescriptor = sourceClientDescriptor,
+              let source = clients[sourceDescriptor],
+              let sourceId = source.sourceId,
+              (pendingBySource[sourceId] ?? 0)
+                < ProtocolVersion.maxInFlightCommands else {
+            return
+        }
+        dispatch(
+            tabId: tabId,
+            origin: nil,
+            originDescriptor: nil,
+            originRequestId: nil,
+            source: source,
+            sourceDescriptor: sourceDescriptor,
+            sourceId: sourceId
+        )
+    }
+
+    private func dispatch(
+        tabId: Int,
+        origin: Client?,
+        originDescriptor: Int32?,
+        originRequestId: String?,
+        source: Client,
+        sourceDescriptor: Int32,
+        sourceId: String
+    ) {
+        let requestId = originRequestId ?? UUID().uuidString
+        pendingRequests[requestId] = PendingCommand(
+            originDescriptor: originDescriptor,
+            originRequestId: originRequestId,
+            command: "activate-tab",
+            sourceId: sourceId,
+            tabId: tabId
+        )
+        pendingBySource[sourceId, default: 0] += 1
+        if origin != nil {
+            origin?.pendingCommandCount += 1
+        }
+
+        if source.isLegacy {
+            send(
+                ActivateTab(tabId: tabId),
+                to: sourceDescriptor,
+                urgent: true
+            )
+        } else {
+            send(
+                ActivateTab(
+                    tabId: tabId,
+                    requestId: requestId,
+                    sourceId: sourceId
+                ),
+                to: sourceDescriptor,
+                urgent: true
+            )
+        }
+    }
+
+    private func completeCommand(_ result: CommandResult) {
+        guard let pending = takePending(result.requestId) else {
+            return
+        }
+        guard let originDescriptor = pending.originDescriptor,
+              let origin = clients[originDescriptor] else {
+            return
+        }
+        origin.pendingCommandCount = max(0, origin.pendingCommandCount - 1)
+        if let originRequestId = pending.originRequestId {
+            send(
+                CommandResult(
+                    requestId: originRequestId,
+                    command: result.command,
+                    sourceId: pending.sourceId,
+                    ok: result.ok,
+                    result: result.result,
+                    error: result.error
+                ),
+                to: originDescriptor,
+                urgent: true
+            )
+        } else {
+            send(
+                ActivationResult(
+                    tabId: pending.tabId,
+                    ok: result.ok,
+                    error: result.ok ? nil : result.error?.message
+                ),
+                to: originDescriptor,
+                urgent: true
+            )
+        }
+    }
+
+    private func completeLegacyActivation(
+        _ descriptor: Int32,
+        _ result: ActivationResult
+    ) {
+        guard let source = clients[descriptor], source.isProducer else {
+            return
+        }
+        let matching = pendingRequests.filter { _, pending in
+            pending.sourceId == source.sourceId
+                && pending.tabId == result.tabId
+        }
+        for (requestId, _) in matching {
+            guard let pending = takePending(requestId) else {
+                continue
+            }
+            guard let originDescriptor = pending.originDescriptor,
+                  let origin = clients[originDescriptor] else {
+                continue
+            }
+            origin.pendingCommandCount = max(0, origin.pendingCommandCount - 1)
+            if pending.originRequestId == nil {
+                send(
+                    ActivationResult(
+                        tabId: result.tabId,
+                        ok: result.ok,
+                        error: result.error
+                    ),
+                    to: originDescriptor,
+                    urgent: true
+                )
+                continue
+            }
+            let failure: ProtocolFailure? = result.ok
+                ? nil
+                : legacyFailure(result.error)
+            send(
+                CommandResult(
+                    requestId: pending.originRequestId ?? requestId,
+                    command: pending.command,
+                    sourceId: pending.sourceId,
+                    ok: result.ok,
+                    result: result.ok ? .object([:]) : nil,
+                    error: failure
+                ),
+                to: originDescriptor,
+                urgent: true
+            )
+        }
+    }
+
+    private func legacyFailure(_ message: String?) -> ProtocolFailure {
+        let text = message ?? "Chrome could not switch the tab."
+        if text.contains("No tab") {
+            return ProtocolFailure.tabNotFound(text)
+        }
+        if text.contains("Chrome is not connected") {
+            return ProtocolFailure.sourceDisconnected(text)
+        }
+        return ProtocolFailure(
+            code: "command-failed",
+            message: text,
+            retryable: false
+        )
+    }
+
+    @discardableResult
+    private func takePending(_ requestId: String) -> PendingCommand? {
+        guard let pending = pendingRequests.removeValue(forKey: requestId) else {
+            return nil
+        }
+        if let count = pendingBySource[pending.sourceId] {
+            pendingBySource[pending.sourceId] = max(0, count - 1)
+        }
+        return pending
+    }
+
+    private func reply(
+        to descriptor: Int32,
+        request: ActivateTab,
+        failure: ProtocolFailure
+    ) {
+        if request.requestId == nil {
+            send(
+                ActivationResult(
+                    tabId: request.tabId,
+                    ok: false,
+                    error: failure.message
+                ),
+                to: descriptor,
+                urgent: true
+            )
+        } else {
+            send(
+                CommandResult(
+                    requestId: request.requestId ?? "",
+                    command: "activate-tab",
+                    sourceId: request.sourceId ?? "",
+                    ok: false,
+                    error: failure
+                ),
+                to: descriptor,
+                urgent: true
+            )
+        }
+    }
+
     private func disconnectClient(_ descriptor: Int32) {
-        clients[descriptor]?.source.cancel()
+        guard let client = clients[descriptor] else {
+            return
+        }
         clients.removeValue(forKey: descriptor)
+        client.writeSource?.cancel()
+        client.source.cancel()
+
+        for (requestId, pending) in Array(pendingRequests)
+        where pending.originDescriptor == descriptor {
+            pendingRequests.removeValue(forKey: requestId)
+            if let count = pendingBySource[pending.sourceId] {
+                pendingBySource[pending.sourceId] = max(0, count - 1)
+            }
+        }
+
+        guard client.isProducer, let sourceId = client.sourceId else {
+            return
+        }
+
+        for (requestId, pending) in Array(pendingRequests)
+        where pending.sourceId == sourceId {
+            guard let originDescriptor = pending.originDescriptor,
+                  let origin = clients[originDescriptor] else {
+                pendingRequests.removeValue(forKey: requestId)
+                continue
+            }
+            origin.pendingCommandCount = max(0, origin.pendingCommandCount - 1)
+            let failure = ProtocolFailure.outcomeUnknown(
+                "The command was sent but the tab source disconnected before it answered."
+            )
+            if pending.originRequestId == nil {
+                send(
+                    ActivationResult(
+                        tabId: pending.tabId,
+                        ok: false,
+                        error: failure.message
+                    ),
+                    to: originDescriptor,
+                    urgent: true
+                )
+            } else {
+                send(
+                    CommandResult(
+                        requestId: pending.originRequestId ?? requestId,
+                        command: pending.command,
+                        sourceId: pending.sourceId,
+                        ok: false,
+                        error: failure
+                    ),
+                    to: originDescriptor,
+                    urgent: true
+                )
+            }
+            pendingRequests.removeValue(forKey: requestId)
+            pendingBySource[sourceId] = max(
+                0,
+                (pendingBySource[sourceId] ?? 1) - 1
+            )
+        }
+        pendingBySource.removeValue(forKey: sourceId)
 
         guard sourceClientDescriptor == descriptor else {
             return
@@ -366,71 +860,200 @@ final class TabBridge {
         return clients[descriptor]?.latestSnapshot
     }
 
-    private func sendActivate(tabId: Int, to descriptor: Int32) {
-        write(ActivateTab(tabId: tabId), to: descriptor)
-    }
-
-    private func send(snapshot: TabsSnapshot, to descriptor: Int32) {
-        write(snapshot, to: descriptor)
-    }
-
-    private func send(
-        activationResult: ActivationResult,
-        to descriptor: Int32
-    ) {
-        write(activationResult, to: descriptor)
+    private func replayState(to descriptor: Int32) {
+        guard let client = clients[descriptor] else {
+            return
+        }
+        if client.receive.contains("tabs-snapshot"),
+           let snapshot = latestSourceSnapshot() {
+            send(
+                snapshot,
+                to: descriptor,
+                urgent: false,
+                coalesceKey: "snapshot"
+            )
+        }
+        if client.receive.contains("tab-preview") {
+            for preview in latestPreviews.values {
+                send(
+                    preview,
+                    to: descriptor,
+                    urgent: false,
+                    coalesceKey: "preview:\(preview.tabId)"
+                )
+            }
+        }
+        if client.receive.contains("tab-favicon") {
+            for favicon in latestFavicons.values {
+                send(
+                    favicon,
+                    to: descriptor,
+                    urgent: false,
+                    coalesceKey: "favicon:\(favicon.tabId)"
+                )
+            }
+        }
     }
 
     private func broadcast(snapshot: TabsSnapshot) {
-        for descriptor in toolClientDescriptors() {
-            send(snapshot: snapshot, to: descriptor)
+        for (descriptor, client) in clients
+        where client.isConsumer && client.receive.contains("tabs-snapshot") {
+            send(
+                snapshot,
+                to: descriptor,
+                urgent: false,
+                coalesceKey: "snapshot"
+            )
         }
     }
 
-    private func broadcast(activationResult: ActivationResult) {
-        for descriptor in toolClientDescriptors() {
-            send(activationResult: activationResult, to: descriptor)
+    private func broadcast(preview: TabPreview) {
+        for (descriptor, client) in clients
+        where client.isConsumer && client.receive.contains("tab-preview") {
+            send(
+                preview,
+                to: descriptor,
+                urgent: false,
+                coalesceKey: "preview:\(preview.tabId)"
+            )
         }
     }
 
-    private func toolClientDescriptors() -> [Int32] {
-        clients.compactMap { descriptor, client in
-            client.isTool ? descriptor : nil
+    private func broadcast(favicon: TabFavicon) {
+        for (descriptor, client) in clients
+        where client.isConsumer && client.receive.contains("tab-favicon") {
+            send(
+                favicon,
+                to: descriptor,
+                urgent: false,
+                coalesceKey: "favicon:\(favicon.tabId)"
+            )
         }
     }
 
-    private func write<Message: Encodable>(
+    private func trimImageCaches(for snapshot: TabsSnapshot) {
+        let previewIds = Set(
+            snapshot.tabs
+                .filter { $0.previewCapturedAt != nil }
+                .map(\.id)
+        )
+        for tabId in latestPreviews.keys where !previewIds.contains(tabId) {
+            latestPreviews.removeValue(forKey: tabId)
+        }
+        let currentURLs = Dictionary(
+            uniqueKeysWithValues: snapshot.tabs.map { ($0.id, $0.url) }
+        )
+        for (tabId, favicon) in latestFavicons
+        where currentURLs[tabId] != favicon.pageUrl {
+            latestFavicons.removeValue(forKey: tabId)
+        }
+    }
+
+    private func send<Message: Encodable>(
         _ message: Message,
-        to descriptor: Int32
+        to descriptor: Int32,
+        urgent: Bool = false,
+        coalesceKey: String? = nil
     ) {
+        guard let client = clients[descriptor] else {
+            return
+        }
         do {
             var payload = try encoder.encode(message)
             payload.append(0x0A)
-            try write(payload, to: descriptor)
+            guard client.queue.enqueue(
+                payload,
+                urgent: urgent,
+                coalesceKey: coalesceKey
+            ) else {
+                disconnectClient(descriptor)
+                return
+            }
+            ensureWriteSource(descriptor, client)
+            flushClient(descriptor)
         } catch {
             disconnectClient(descriptor)
         }
     }
 
-    private func write(_ data: Data, to descriptor: Int32) throws {
-        try data.withUnsafeBytes { rawBuffer in
-            guard let baseAddress = rawBuffer.baseAddress else {
-                return
+    private func ensureWriteSource(_ descriptor: Int32, _ client: Client) {
+        guard client.writeSource == nil else {
+            return
+        }
+        let source = DispatchSource.makeWriteSource(
+            fileDescriptor: descriptor,
+            queue: queue
+        )
+        source.setEventHandler { [weak self] in
+            self?.flushClient(descriptor)
+        }
+        client.writeSource = source
+        source.resume()
+    }
+
+    private func flushClient(_ descriptor: Int32) {
+        guard let client = clients[descriptor] else {
+            return
+        }
+        while true {
+            if let pending = client.pendingWrite {
+                switch writeSome(descriptor, pending.data, offset: pending.offset) {
+                case let .written(count):
+                    let offset = pending.offset + count
+                    if offset >= pending.data.count {
+                        client.pendingWrite = nil
+                    } else {
+                        client.pendingWrite = (pending.data, offset)
+                    }
+                case .wouldBlock:
+                    return
+                case .failed:
+                    disconnectClient(descriptor)
+                    return
+                }
+                continue
             }
 
-            var bytesWritten = 0
-            while bytesWritten < data.count {
-                let result = Darwin.write(
-                    descriptor,
-                    baseAddress.advanced(by: bytesWritten),
-                    data.count - bytesWritten
-                )
-                guard result > 0 else {
-                    throw BridgeError.systemCall("write", errno)
+            guard let line = client.queue.dequeue() else {
+                client.writeSource?.cancel()
+                client.writeSource = nil
+                if client.closeAfterFlush {
+                    disconnectClient(descriptor)
                 }
-                bytesWritten += result
+                return
             }
+            client.pendingWrite = (line, 0)
         }
+    }
+
+    private func writeSome(
+        _ descriptor: Int32,
+        _ data: Data,
+        offset: Int
+    ) -> WriteOutcome {
+        let result = data.withUnsafeBytes { rawBuffer -> Int in
+            guard let baseAddress = rawBuffer.baseAddress else {
+                return 0
+            }
+            return Darwin.write(
+                descriptor,
+                baseAddress.advanced(by: offset),
+                data.count - offset
+            )
+        }
+        if result > 0 {
+            return .written(result)
+        }
+        if result == 0 {
+            return .failed
+        }
+        if errno == EAGAIN || errno == EWOULDBLOCK {
+            return .wouldBlock
+        }
+        if errno == EINTR {
+            return .written(0)
+        }
+        return .failed
     }
 
     private func notifySnapshot(_ snapshot: TabsSnapshot) {
@@ -458,11 +1081,14 @@ final class TabBridge {
     }
 
     private enum ClientMessage: Decodable {
+        case hello(HelloMessage)
+        case helloResult(HelloResultMessage)
+        case cliHello
         case snapshot(TabsSnapshot)
         case preview(TabPreview)
         case favicon(TabFavicon)
-        case cliHello
         case activateTab(ActivateTab)
+        case commandResult(CommandResult)
         case activationResult(ActivationResult)
         case ignored
 
@@ -473,6 +1099,10 @@ final class TabBridge {
         init(from decoder: Decoder) throws {
             let container = try decoder.container(keyedBy: CodingKeys.self)
             switch try container.decode(String.self, forKey: .type) {
+            case "hello":
+                self = .hello(try HelloMessage(from: decoder))
+            case "hello-result":
+                self = .helloResult(try HelloResultMessage(from: decoder))
             case "tabs-snapshot":
                 self = .snapshot(try TabsSnapshot(from: decoder))
             case "tab-preview":
@@ -483,6 +1113,8 @@ final class TabBridge {
                 self = .cliHello
             case "activate-tab":
                 self = .activateTab(try ActivateTab(from: decoder))
+            case "command-result":
+                self = .commandResult(try CommandResult(from: decoder))
             case "activation-result":
                 self = .activationResult(
                     try ActivationResult(from: decoder)

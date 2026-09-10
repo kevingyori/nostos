@@ -1,4 +1,7 @@
 const NATIVE_HOST_NAME = "com.nostos.switcher";
+const EXTENSION_VERSION = chrome.runtime.getManifest?.().version ?? "4.6.0";
+const PROTOCOL_VERSION = 1;
+const MAX_IN_FLIGHT_COMMANDS = 64;
 const SNAPSHOT_DELAY_MS = 35;
 const CAPTURE_DELAY_MS = 750;
 const CAPTURE_MIN_INTERVAL_MS = 550;
@@ -28,6 +31,82 @@ let faviconProcessing = false;
 let captureTimer = null;
 let pendingCapture = null;
 let lastCaptureStartedAt = 0;
+let sourceId = null;
+let revision = 0;
+let profileId = null;
+let profileIdPromise = null;
+let connectionReady = null;
+let negotiatedProtocolVersion = null;
+const commandQueue = [];
+let commandProcessing = false;
+let pendingCommandCount = 0;
+
+function ensureProfileId() {
+  if (profileIdPromise) {
+    return profileIdPromise;
+  }
+
+  profileIdPromise = (async () => {
+    const storage = chrome.storage?.local;
+    if (storage) {
+      try {
+        const stored = await storage.get("profileId");
+        if (typeof stored?.profileId === "string" && stored.profileId) {
+          profileId = stored.profileId;
+          return profileId;
+        }
+      } catch (error) {
+        console.warn("Nostos could not read its stored profile id.", error);
+      }
+    }
+
+    profileId = crypto.randomUUID();
+    if (storage) {
+      try {
+        await storage.set({ profileId });
+      } catch (error) {
+        console.warn("Nostos could not store its profile id.", error);
+      }
+    }
+    return profileId;
+  })();
+
+  return profileIdPromise;
+}
+
+function sendProducerHello(port) {
+  port.postMessage({
+    type: "hello",
+    role: "producer",
+    protocol: { min: PROTOCOL_VERSION, max: PROTOCOL_VERSION },
+    client: {
+      name: "nostos-extension",
+      version: EXTENSION_VERSION,
+      instanceId: sourceId
+    },
+    source: {
+      profileId,
+      sourceId,
+      extensionVersion: EXTENSION_VERSION
+    },
+    publish: ["tabs-snapshot", "tab-preview", "tab-favicon"],
+    commands: ["activate-tab"]
+  });
+}
+
+async function startNativeConnection(port) {
+  const id = await ensureProfileId();
+  if (nativePort !== port) {
+    return;
+  }
+
+  profileId = id;
+  try {
+    sendProducerHello(port);
+  } catch (error) {
+    console.error("Nostos could not send its producer hello.", error);
+  }
+}
 
 function orderedTabs(tabs, activeTabId) {
   return tabs
@@ -105,6 +184,9 @@ async function sendSnapshot() {
     }
     port.postMessage({
       type: "tabs-snapshot",
+      sourceId,
+      profileId,
+      revision: revision + 1,
       generatedAt: Date.now(),
       activeTabId,
       tabs: snapshotTabs.map((tab, index) =>
@@ -114,6 +196,7 @@ async function sendSnapshot() {
         )
       )
     });
+    revision += 1;
     snapshotTabIds = new Set(snapshotTabs.map((tab) => tab.id));
     hasSentSnapshot = true;
     for (const tab of previewTabs) {
@@ -130,7 +213,7 @@ async function sendSnapshot() {
 }
 
 function scheduleSnapshot() {
-  if (!nativePort) {
+  if (!nativePort || !connectionReady) {
     return;
   }
 
@@ -368,35 +451,130 @@ async function scheduleCurrentTabCapture() {
   }
 }
 
-async function activateTab(port, tabId) {
+function replyCommandResult(port, command, ok, error) {
+  try {
+    if (typeof command.requestId === "string") {
+      const response = {
+        type: "command-result",
+        requestId: command.requestId,
+        command: "activate-tab",
+        sourceId,
+        ok
+      };
+      if (ok) {
+        response.result = {};
+      } else {
+        response.error = error;
+      }
+      port.postMessage(response);
+      return;
+    }
+
+    if (ok) {
+      port.postMessage({
+        type: "activation-result",
+        tabId: command.tabId,
+        ok: true
+      });
+      return;
+    }
+    port.postMessage({
+      type: "activation-result",
+      tabId: command.tabId,
+      ok: false,
+      error: error.message
+    });
+  } catch (postError) {
+    console.error("Nostos could not send a command result.", postError);
+  }
+}
+
+async function activateTab(port, command) {
+  const tabId = command.tabId;
   try {
     const tab = await chrome.tabs.get(tabId);
     await chrome.windows.update(tab.windowId, { focused: true });
     await chrome.tabs.update(tabId, { active: true });
-    port.postMessage({ type: "activation-result", tabId, ok: true });
+    replyCommandResult(port, command, true);
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     console.error(`Nostos could not activate tab ${tabId}.`, error);
-    port.postMessage({
-      type: "activation-result",
-      tabId,
-      ok: false,
-      error: message
+    replyCommandResult(port, command, false, {
+      code: /no tab with id/i.test(message) ? "tab-not-found" : "invalid-message",
+      message,
+      retryable: false
     });
   }
 }
 
+async function processCommandQueue() {
+  if (commandProcessing) {
+    return;
+  }
+  commandProcessing = true;
+  try {
+    while (commandQueue.length > 0) {
+      const entry = commandQueue.shift();
+      try {
+        await activateTab(entry.port, entry.command);
+      } finally {
+        pendingCommandCount -= 1;
+      }
+    }
+  } finally {
+    commandProcessing = false;
+  }
+}
+
+function queueActivateTab(port, command) {
+  if (pendingCommandCount >= MAX_IN_FLIGHT_COMMANDS) {
+    replyCommandResult(port, command, false, {
+      code: "too-many-commands",
+      message: "Too many commands are already in flight.",
+      retryable: true
+    });
+    return;
+  }
+
+  pendingCommandCount += 1;
+  commandQueue.push({ port, command });
+  void processCommandQueue();
+}
+
 function handleNativeMessage(port, message) {
+  if (message?.type === "hello-result") {
+    if (message.ok) {
+      negotiatedProtocolVersion = Number.isInteger(message.version)
+        ? message.version
+        : null;
+      return;
+    }
+
+    negotiatedProtocolVersion = null;
+    console.error(
+      "Nostos protocol negotiation failed; continuing in legacy-compatible mode.",
+      message.error
+    );
+    return;
+  }
+
   if (message?.type === "host-ready") {
-    reconnectDelayMs = 1_000;
-    scheduleSnapshot();
-    for (const [tabId, preview] of previewCache) {
-      sendTabPreview(port, tabId, preview);
-    }
-    for (const [tabId, favicon] of faviconCache) {
-      sendTabFavicon(port, tabId, favicon);
-    }
-    void scheduleCurrentTabCapture();
+    const ready = connectionReady;
+    void ready?.then(() => {
+      if (nativePort !== port) {
+        return;
+      }
+
+      reconnectDelayMs = 1_000;
+      scheduleSnapshot();
+      for (const [tabId, preview] of previewCache) {
+        sendTabPreview(port, tabId, preview);
+      }
+      for (const [tabId, favicon] of faviconCache) {
+        sendTabFavicon(port, tabId, favicon);
+      }
+      void scheduleCurrentTabCapture();
+    });
     return;
   }
 
@@ -404,7 +582,7 @@ function handleNativeMessage(port, message) {
     return;
   }
 
-  void activateTab(port, message.tabId);
+  queueActivateTab(port, message);
 }
 
 function scheduleReconnect() {
@@ -438,6 +616,9 @@ function connectNativeHost() {
   }
 
   nativePort = port;
+  sourceId = crypto.randomUUID();
+  revision = 0;
+  connectionReady = startNativeConnection(port);
   port.onMessage.addListener((message) => {
     handleNativeMessage(port, message);
   });
@@ -447,13 +628,18 @@ function connectNativeHost() {
     }
 
     nativePort = null;
+    connectionReady = null;
     const error = chrome.runtime.lastError;
     if (error) {
       console.error("Nostos native host disconnected.", error.message);
     }
     scheduleReconnect();
   });
-  scheduleSnapshot();
+  void connectionReady.then(() => {
+    if (nativePort === port) {
+      scheduleSnapshot();
+    }
+  });
 }
 
 const tabEvents = [

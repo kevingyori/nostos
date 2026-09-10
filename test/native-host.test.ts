@@ -3,7 +3,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { createServer, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { delimiter, join, resolve } from "node:path";
-import { spawn } from "node:child_process";
+import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import test from "node:test";
 import {
   encodeNativeMessage,
@@ -11,12 +11,24 @@ import {
   NativeMessageDecoder
 } from "../src/protocol.js";
 
-test("native host broadcasts snapshots and relays activation requests", async (context) => {
-  const directory = await mkdtemp(join(tmpdir(), "nostos-test-"));
-  const socketPaths = [
-    join(directory, "cli.sock"),
-    join(directory, "swift.sock")
-  ];
+interface Harness {
+  host: ChildProcessWithoutNullStreams;
+  socketPaths: string[];
+  clients: Socket[];
+  nextClientMessage: (index: number) => Promise<unknown>;
+  nextNativeMessage: () => Promise<unknown>;
+  sendNative: (message: unknown) => void;
+  sendClient: (index: number, message: unknown) => void;
+  close: () => Promise<void>;
+}
+
+async function startHarness(
+  directory: string,
+  socketCount: number
+): Promise<Harness> {
+  const socketPaths = Array.from({ length: socketCount }, (_, index) =>
+    join(directory, `app-${index}.sock`)
+  );
   const servers = socketPaths.map(() => createServer());
   await Promise.all(
     servers.map(
@@ -38,13 +50,6 @@ test("native host broadcasts snapshots and relays activation requests", async (c
       stdio: ["pipe", "pipe", "pipe"]
     }
   );
-  context.after(async () => {
-    host.kill();
-    for (const server of servers) {
-      server.close();
-    }
-    await rm(directory, { recursive: true, force: true });
-  });
 
   const clients = await Promise.all(
     servers.map(
@@ -71,6 +76,7 @@ test("native host broadcasts snapshots and relays activation requests", async (c
       }
     });
   });
+
   const nextClientMessage = (index: number): Promise<unknown> => {
     const message = clientMessages[index]?.shift();
     if (message) {
@@ -80,10 +86,11 @@ test("native host broadcasts snapshots and relays activation requests", async (c
       clientWaiters[index]?.push(resolveMessage);
     });
   };
+
   const nativeDecoder = new NativeMessageDecoder();
   const nativeMessages: unknown[] = [];
   const nativeWaiters: Array<(message: unknown) => void> = [];
-  host.stdout.on("data", (chunk) => {
+  host.stdout.on("data", (chunk: Buffer) => {
     for (const message of nativeDecoder.push(chunk)) {
       const waiter = nativeWaiters.shift();
       if (waiter) {
@@ -102,61 +109,248 @@ test("native host broadcasts snapshots and relays activation requests", async (c
       nativeWaiters.push(resolveMessage);
     });
   };
-  assert.deepEqual(await nextNativeMessage(), { type: "host-ready" });
-  const snapshot = {
-    type: "tabs-snapshot",
-    generatedAt: 1,
-    activeTabId: 2,
-    tabs: [
-      {
-        id: 2,
-        windowId: 1,
-        index: 0,
-        active: true,
-        pinned: false,
-        title: "Current",
-        url: "https://example.com",
-        previewCapturedAt: 42,
-        lastAccessed: 10
+
+  return {
+    host,
+    socketPaths,
+    clients,
+    nextClientMessage,
+    nextNativeMessage,
+    sendNative(message) {
+      host.stdin.write(encodeNativeMessage(message));
+    },
+    sendClient(index, message) {
+      clients[index]?.write(`${JSON.stringify(message)}\n`);
+    },
+    async close() {
+      host.kill();
+      for (const server of servers) {
+        server.close();
       }
-    ]
+      await rm(directory, { recursive: true, force: true });
+    }
   };
+}
 
-  const relayedSnapshots = clients.map((_, index) =>
-    nextClientMessage(index)
-  );
-  host.stdin.write(encodeNativeMessage(snapshot));
-  assert.deepEqual(await Promise.all(relayedSnapshots), [snapshot, snapshot]);
+const SNAPSHOT = {
+  type: "tabs-snapshot",
+  sourceId: "source-1",
+  profileId: "profile-1",
+  revision: 1,
+  generatedAt: 1,
+  activeTabId: 2,
+  tabs: [
+    {
+      id: 2,
+      windowId: 1,
+      index: 0,
+      active: true,
+      pinned: false,
+      title: "Current",
+      url: "https://example.com",
+      previewCapturedAt: 42,
+      lastAccessed: 10
+    }
+  ]
+};
 
-  const preview = {
-    type: "tab-preview",
-    tabId: 2,
-    capturedAt: 42,
-    dataUrl: "data:image/jpeg;base64,cHJldmlldw=="
-  };
-  const relayedPreviews = clients.map((_, index) =>
-    nextClientMessage(index)
-  );
-  host.stdin.write(encodeNativeMessage(preview));
-  assert.deepEqual(await Promise.all(relayedPreviews), [preview, preview]);
+test("native host negotiates the producer hello and routes results to the origin", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "nostos-test-"));
+  const harness = await startHarness(directory, 2);
+  try {
+    assert.deepEqual(await harness.nextNativeMessage(), { type: "host-ready" });
 
-  const favicon = {
-    type: "tab-favicon",
-    tabId: 2,
-    pageUrl: "https://example.com",
-    dataUrl: "data:image/png;base64,iVBORw0KGgo="
-  };
-  const relayedFavicons = clients.map((_, index) =>
-    nextClientMessage(index)
-  );
-  host.stdin.write(encodeNativeMessage(favicon));
-  assert.deepEqual(await Promise.all(relayedFavicons), [favicon, favicon]);
+    harness.sendNative({
+      type: "hello",
+      role: "producer",
+      protocol: { min: 1, max: 1 },
+      client: { name: "nostos-extension", version: "4.6.0", instanceId: "e1" },
+      source: {
+        profileId: "profile-1",
+        sourceId: "source-1",
+        extensionVersion: "4.6.0"
+      },
+      publish: ["tabs-snapshot", "tab-preview", "tab-favicon"],
+      commands: ["activate-tab"]
+    });
 
-  clients[1]?.write('{"type":"activate-tab","tabId":2}\n');
-  assert.deepEqual(await nextNativeMessage(), {
-    type: "activate-tab",
-    tabId: 2
-  });
+    assert.deepEqual(await harness.nextNativeMessage(), {
+      type: "hello-result",
+      ok: true,
+      version: 1,
+      hubVersion: "4.6.0",
+      limits: { maxLineBytes: 8 * 1024 * 1024, maxInFlightCommands: 64 }
+    });
+
+    const producerHellos = await Promise.all([
+      harness.nextClientMessage(0),
+      harness.nextClientMessage(1)
+    ]);
+    for (const hello of producerHellos) {
+      assert.equal(
+        (hello as { type: string; role: string; source?: { sourceId: string } })
+          .type,
+        "hello"
+      );
+      assert.equal(
+        (hello as { role: string }).role,
+        "producer"
+      );
+      assert.equal(
+        (hello as { source?: { sourceId: string } }).source?.sourceId,
+        "source-1"
+      );
+    }
+
+    const relayedSnapshots = [0, 1].map((index) =>
+      harness.nextClientMessage(index)
+    );
+    harness.sendNative(SNAPSHOT);
+    assert.deepEqual(await Promise.all(relayedSnapshots), [
+      SNAPSHOT,
+      SNAPSHOT
+    ]);
+
+    const preview = {
+      type: "tab-preview",
+      tabId: 2,
+      capturedAt: 42,
+      dataUrl: "data:image/jpeg;base64,cHJldmlldw=="
+    };
+    const relayedPreviews = [0, 1].map((index) =>
+      harness.nextClientMessage(index)
+    );
+    harness.sendNative(preview);
+    assert.deepEqual(await Promise.all(relayedPreviews), [preview, preview]);
+
+    harness.sendClient(0, {
+      type: "activate-tab",
+      requestId: "request-1",
+      sourceId: "source-1",
+      tabId: 2
+    });
+    assert.deepEqual(await harness.nextNativeMessage(), {
+      type: "activate-tab",
+      requestId: "request-1",
+      sourceId: "source-1",
+      tabId: 2
+    });
+
+    const routedResult = {
+      type: "command-result",
+      requestId: "request-1",
+      command: "activate-tab",
+      sourceId: "source-1",
+      ok: true,
+      result: {}
+    };
+    const originResult = harness.nextClientMessage(0);
+    harness.sendNative(routedResult);
+    assert.deepEqual(await originResult, routedResult);
+    const otherConnection = await Promise.race([
+      harness.nextClientMessage(1).then(() => "received"),
+      new Promise((resolveTimeout) =>
+        setTimeout(() => resolveTimeout("quiet"), 100)
+      )
+    ]);
+    assert.equal(
+      otherConnection,
+      "quiet",
+      "command results must go only to the origin connection"
+    );
+  } finally {
+    await harness.close();
+  }
+});
+
+test("native host rejects commands for another source", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "nostos-test-"));
+  const harness = await startHarness(directory, 1);
+  try {
+    assert.deepEqual(await harness.nextNativeMessage(), { type: "host-ready" });
+    harness.sendNative({
+      type: "hello",
+      role: "producer",
+      protocol: { min: 1, max: 1 },
+      client: { name: "nostos-extension", version: "4.6.0", instanceId: "e1" },
+      source: { sourceId: "source-1" }
+    });
+    await harness.nextNativeMessage();
+    await harness.nextClientMessage(0);
+
+    harness.sendClient(0, {
+      type: "activate-tab",
+      requestId: "request-2",
+      sourceId: "source-other",
+      tabId: 2
+    });
+    assert.deepEqual(await harness.nextClientMessage(0), {
+      type: "command-result",
+      requestId: "request-2",
+      command: "activate-tab",
+      sourceId: "source-other",
+      ok: false,
+      error: {
+        code: "source-disconnected",
+        message: "Source source-other is not owned by this host.",
+        retryable: true
+      }
+    });
+  } finally {
+    await harness.close();
+  }
+});
+
+test("native host synthesizes identity for a legacy extension", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "nostos-test-"));
+  const harness = await startHarness(directory, 1);
+  try {
+    assert.deepEqual(await harness.nextNativeMessage(), { type: "host-ready" });
+
+    const legacySnapshot = { ...SNAPSHOT };
+    delete (legacySnapshot as Record<string, unknown>).sourceId;
+    delete (legacySnapshot as Record<string, unknown>).profileId;
+    delete (legacySnapshot as Record<string, unknown>).revision;
+    harness.sendNative(legacySnapshot);
+
+    const hello = (await harness.nextClientMessage(0)) as {
+      type: string;
+      protocol: { min: number; max: number };
+      source: { sourceId: string; profileId?: string };
+    };
+    assert.equal(hello.type, "hello");
+    assert.deepEqual(hello.protocol, { min: 0, max: 0 });
+    assert.equal(typeof hello.source.sourceId, "string");
+    assert.equal(hello.source.profileId, undefined);
+    assert.deepEqual(await harness.nextClientMessage(0), legacySnapshot);
+  } finally {
+    await harness.close();
+  }
+});
+
+test("native host rejects incompatible producer protocol versions", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "nostos-test-"));
+  const harness = await startHarness(directory, 1);
+  try {
+    assert.deepEqual(await harness.nextNativeMessage(), { type: "host-ready" });
+    harness.sendNative({
+      type: "hello",
+      role: "producer",
+      protocol: { min: 7, max: 9 },
+      client: { name: "nostos-extension", version: "9.0.0", instanceId: "e1" },
+      source: { sourceId: "source-9" }
+    });
+    const result = (await harness.nextNativeMessage()) as {
+      type: string;
+      ok: boolean;
+      error?: { code: string };
+    };
+    assert.equal(result.type, "hello-result");
+    assert.equal(result.ok, false);
+    assert.equal(result.error?.code, "protocol-version-mismatch");
+  } finally {
+    await harness.close();
+  }
 });
 
 test("native host exits after malformed Chrome input", async () => {

@@ -436,13 +436,25 @@ private func sendMessage<Message: Encodable>(
     try sendLine(String(decoding: data, as: UTF8.self), to: descriptor)
 }
 
+private var testReadBuffers: [Int32: Data] = [:]
+
 private func readLine(
     from descriptor: Int32,
     timeout: TimeInterval
 ) throws -> String? {
-    var buffer = Data()
+    var buffer = testReadBuffers[descriptor] ?? Data()
     let deadline = Date().addingTimeInterval(timeout)
-    while Date() < deadline {
+    while true {
+        if let newline = buffer.firstIndex(of: 0x0A) {
+            let line = String(decoding: buffer[..<newline], as: UTF8.self)
+            let remainder = buffer[buffer.index(after: newline)...]
+            testReadBuffers[descriptor] = Data(remainder)
+            return line
+        }
+        if Date() >= deadline {
+            testReadBuffers[descriptor] = buffer
+            return nil
+        }
         var pollDescriptor = pollfd(
             fd: descriptor,
             events: Int16(POLLIN),
@@ -456,15 +468,73 @@ private func readLine(
             if count > 0 {
                 buffer.append(contentsOf: chunk.prefix(count))
             }
-            if let newline = buffer.firstIndex(of: 0x0A) {
-                return String(decoding: buffer[..<newline], as: UTF8.self)
-            }
         }
     }
-    return nil
 }
 
-private func testBridgeServesToolClients() throws {
+private func readMessage<Message: Decodable>(
+    _ type: Message.Type,
+    from descriptor: Int32,
+    timeout: TimeInterval = 1
+) throws -> Message? {
+    guard let line = try readLine(from: descriptor, timeout: timeout) else {
+        return nil
+    }
+    return try JSONDecoder().decode(Message.self, from: Data(line.utf8))
+}
+
+private func producerHello(sourceId: String) -> HelloMessage {
+    HelloMessage(
+        type: "hello",
+        role: "producer",
+        protocolRange: ProtocolRange(min: 1, max: 1),
+        client: ClientInfo(
+            name: "test-host",
+            version: "1",
+            instanceId: "host-1"
+        ),
+        source: SourceInfo(
+            sourceId: sourceId,
+            profileId: "profile-1",
+            extensionVersion: "4.6.0"
+        ),
+        publish: ["tabs-snapshot", "tab-preview", "tab-favicon"],
+        commands: ["activate-tab"]
+    )
+}
+
+private func consumerHello() -> HelloMessage {
+    HelloMessage(
+        type: "hello",
+        role: "cli",
+        protocolRange: ProtocolRange(min: 1, max: 1),
+        client: ClientInfo(
+            name: "test-cli",
+            version: "1",
+            instanceId: "cli-1"
+        ),
+        receive: ["tabs-snapshot"]
+    )
+}
+
+private func waitForSnapshot(
+    _ received: @autoclosure () -> TabsSnapshot?,
+    timeout: TimeInterval = 1
+) throws -> TabsSnapshot {
+    let deadline = Date().addingTimeInterval(timeout)
+    while let snapshot = received(), Date() < deadline {
+        return snapshot
+    }
+    while received() == nil && Date() < deadline {
+        RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+    }
+    guard let snapshot = received() else {
+        throw TestFailure(description: "Timed out waiting for a snapshot.")
+    }
+    return snapshot
+}
+
+private func testBridgeServesV1ToolClients() throws {
     let socketPath = "/tmp/nostos-swift-tool-\(getpid()).sock"
     defer {
         try? FileManager.default.removeItem(atPath: socketPath)
@@ -478,64 +548,344 @@ private func testBridgeServesToolClients() throws {
 
     let host = try connectClient(to: socketPath)
     defer { Darwin.close(host) }
-    let sentSnapshot = snapshot(tabCount: 3, activeTabId: 1)
-    try sendMessage(sentSnapshot, to: host)
-
-    let snapshotDeadline = Date().addingTimeInterval(1)
-    while receivedSnapshot == nil && Date() < snapshotDeadline {
-        RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+    try sendMessage(producerHello(sourceId: "source-1"), to: host)
+    guard let hostResult = try readMessage(
+        HelloResultMessage.self,
+        from: host
+    ) else {
+        throw TestFailure(description: "Bridge must answer the producer hello.")
     }
     try expect(
-        receivedSnapshot == sentSnapshot,
-        "Bridge must accept the host snapshot before serving tools."
+        hostResult.ok && hostResult.version == 1,
+        "Bridge must negotiate version 1 with producers."
+    )
+    try expect(
+        hostResult.limits?.maxInFlightCommands == 64,
+        "Bridge must publish its in-flight command limit."
+    )
+
+    let sentSnapshot = TabsSnapshot(
+        type: "tabs-snapshot",
+        sourceId: "source-1",
+        profileId: "profile-1",
+        revision: 1,
+        generatedAt: 1,
+        activeTabId: 1,
+        tabs: (1...3).map { tab(id: $0, active: $0 == 1) }
+    )
+    try sendMessage(sentSnapshot, to: host)
+    let accepted = try waitForSnapshot(receivedSnapshot)
+    try expect(
+        accepted == sentSnapshot,
+        "Bridge must accept identity-bearing snapshots from version 1 producers."
+    )
+
+    let tool = try connectClient(to: socketPath)
+    defer { Darwin.close(tool) }
+    try sendMessage(consumerHello(), to: tool)
+    guard let toolResult = try readMessage(
+        HelloResultMessage.self,
+        from: tool
+    ) else {
+        throw TestFailure(description: "Bridge must answer the consumer hello.")
+    }
+    try expect(
+        toolResult.ok && toolResult.version == 1,
+        "Bridge must negotiate version 1 with consumers."
+    )
+    guard let replay = try readMessage(TabsSnapshot.self, from: tool) else {
+        throw TestFailure(
+            description: "Bridge must replay the latest snapshot to consumers."
+        )
+    }
+    try expect(
+        replay == sentSnapshot,
+        "Bridge must replay the source snapshot unchanged."
+    )
+
+    try sendMessage(
+        ActivateTab(tabId: 2, requestId: "request-1", sourceId: "source-1"),
+        to: tool
+    )
+    guard let forwarded = try readMessage(ActivateTab.self, from: host) else {
+        throw TestFailure(
+            description: "Bridge must forward version 1 commands to the producer."
+        )
+    }
+    try expect(
+        forwarded.tabId == 2
+            && forwarded.requestId == "request-1"
+            && forwarded.sourceId == "source-1",
+        "Bridge must preserve request and source identity."
+    )
+
+    let result = CommandResult(
+        requestId: "request-1",
+        command: "activate-tab",
+        sourceId: "source-1",
+        ok: true,
+        result: .object([:])
+    )
+    try sendMessage(result, to: host)
+    guard let toolCommandResult = try readMessage(
+        CommandResult.self,
+        from: tool
+    ) else {
+        throw TestFailure(
+            description: "Bridge must relay command results to the origin."
+        )
+    }
+    try expect(
+        toolCommandResult == result,
+        "Bridge must relay the producer result unchanged."
+    )
+}
+
+private func testBridgeRoutesResultsOnlyToOrigin() throws {
+    let socketPath = "/tmp/nostos-swift-origin-\(getpid()).sock"
+    defer {
+        try? FileManager.default.removeItem(atPath: socketPath)
+    }
+
+    let bridge = TabBridge(socketPath: socketPath)
+    try bridge.start()
+    defer { bridge.stop() }
+
+    let host = try connectClient(to: socketPath)
+    defer { Darwin.close(host) }
+    try sendMessage(producerHello(sourceId: "source-1"), to: host)
+    _ = try readMessage(HelloResultMessage.self, from: host)
+    try sendMessage(
+        TabsSnapshot(
+            type: "tabs-snapshot",
+            sourceId: "source-1",
+            profileId: "profile-1",
+            revision: 1,
+            generatedAt: 1,
+            activeTabId: 1,
+            tabs: [tab(id: 1, active: true), tab(id: 2)]
+        ),
+        to: host
+    )
+
+    let first = try connectClient(to: socketPath)
+    defer { Darwin.close(first) }
+    let second = try connectClient(to: socketPath)
+    defer { Darwin.close(second) }
+    for tool in [first, second] {
+        try sendMessage(consumerHello(), to: tool)
+        _ = try readMessage(HelloResultMessage.self, from: tool)
+        _ = try readMessage(TabsSnapshot.self, from: tool)
+    }
+
+    try sendMessage(
+        ActivateTab(tabId: 2, requestId: "request-a", sourceId: "source-1"),
+        to: first
+    )
+    _ = try readMessage(ActivateTab.self, from: host)
+    try sendMessage(
+        CommandResult(
+            requestId: "request-a",
+            command: "activate-tab",
+            sourceId: "source-1",
+            ok: true,
+            result: .object([:])
+        ),
+        to: host
+    )
+    guard try readMessage(CommandResult.self, from: first) != nil else {
+        throw TestFailure(description: "Origin must receive its result.")
+    }
+    let quiet = try readLine(from: second, timeout: 0.2)
+    try expect(
+        quiet == nil,
+        "Non-origin consumers must not receive command results."
+    )
+}
+
+private func testBridgeTranslatesLegacyProducers() throws {
+    let socketPath = "/tmp/nostos-swift-legacy-source-\(getpid()).sock"
+    defer {
+        try? FileManager.default.removeItem(atPath: socketPath)
+    }
+
+    let bridge = TabBridge(socketPath: socketPath)
+    var receivedSnapshot: TabsSnapshot?
+    bridge.onSnapshot = { receivedSnapshot = $0 }
+    try bridge.start()
+    defer { bridge.stop() }
+
+    let host = try connectClient(to: socketPath)
+    defer { Darwin.close(host) }
+    let legacySnapshot = snapshot(tabCount: 3, activeTabId: 1)
+    try sendMessage(legacySnapshot, to: host)
+    let enriched = try waitForSnapshot(receivedSnapshot)
+    guard let sourceId = enriched.sourceId else {
+        throw TestFailure(
+            description: "Bridge must assign a source id to legacy producers."
+        )
+    }
+    try expect(
+        enriched.tabs == legacySnapshot.tabs && enriched.revision == 1,
+        "Bridge must stamp revision and keep tabs for legacy snapshots."
+    )
+
+    let tool = try connectClient(to: socketPath)
+    defer { Darwin.close(tool) }
+    try sendMessage(consumerHello(), to: tool)
+    _ = try readMessage(HelloResultMessage.self, from: tool)
+    guard let replay = try readMessage(TabsSnapshot.self, from: tool) else {
+        throw TestFailure(description: "Bridge must replay legacy snapshots.")
+    }
+    try expect(
+        replay.sourceId == sourceId,
+        "Replayed snapshots must carry the synthesized source id."
+    )
+
+    try sendMessage(
+        ActivateTab(tabId: 2, requestId: "request-legacy", sourceId: sourceId),
+        to: tool
+    )
+    guard let forwarded = try readMessage(ActivateTab.self, from: host) else {
+        throw TestFailure(description: "Bridge must dispatch to legacy producers.")
+    }
+    try expect(
+        forwarded.tabId == 2 && forwarded.requestId == nil,
+        "Legacy producers must receive the legacy command shape."
+    )
+    try sendMessage(ActivationResult(tabId: 2, ok: true), to: host)
+    guard let result = try readMessage(CommandResult.self, from: tool) else {
+        throw TestFailure(
+            description: "Bridge must translate legacy results for modern consumers."
+        )
+    }
+    try expect(
+        result.requestId == "request-legacy" && result.ok,
+        "Translated results must correlate by the consumer request id."
+    )
+}
+
+private func testBridgeTranslatesLegacyConsumers() throws {
+    let socketPath = "/tmp/nostos-swift-legacy-tool-\(getpid()).sock"
+    defer {
+        try? FileManager.default.removeItem(atPath: socketPath)
+    }
+
+    let bridge = TabBridge(socketPath: socketPath)
+    try bridge.start()
+    defer { bridge.stop() }
+
+    let host = try connectClient(to: socketPath)
+    defer { Darwin.close(host) }
+    try sendMessage(producerHello(sourceId: "source-1"), to: host)
+    _ = try readMessage(HelloResultMessage.self, from: host)
+    try sendMessage(
+        TabsSnapshot(
+            type: "tabs-snapshot",
+            sourceId: "source-1",
+            profileId: "profile-1",
+            revision: 1,
+            generatedAt: 1,
+            activeTabId: 1,
+            tabs: [tab(id: 1, active: true), tab(id: 2)]
+        ),
+        to: host
     )
 
     let tool = try connectClient(to: socketPath)
     defer { Darwin.close(tool) }
     try sendLine(#"{"type":"cli-hello"}"#, to: tool)
-
-    guard let replayLine = try readLine(from: tool, timeout: 1) else {
+    guard try readMessage(TabsSnapshot.self, from: tool) != nil else {
         throw TestFailure(
-            description: "Bridge must replay the latest snapshot to tools."
+            description: "Legacy consumers must receive the snapshot replay."
         )
     }
-    let replay = try JSONDecoder().decode(
-        TabsSnapshot.self,
-        from: Data(replayLine.utf8)
-    )
+
+    try sendLine(#"{"type":"activate-tab","tabId":2}"#, to: tool)
+    guard let forwarded = try readMessage(ActivateTab.self, from: host) else {
+        throw TestFailure(
+            description: "Bridge must translate legacy commands for modern producers."
+        )
+    }
     try expect(
-        replay == sentSnapshot,
-        "Bridge must replay the source snapshot to tool clients."
+        forwarded.tabId == 2
+            && forwarded.requestId != nil
+            && forwarded.sourceId == "source-1",
+        "Modern producers must receive the version 1 command shape."
     )
-
-    try sendMessage(ActivateTab(tabId: 2), to: tool)
-    guard let activationLine = try readLine(from: host, timeout: 1) else {
-        throw TestFailure(
-            description: "Bridge must forward tool activations to the host."
-        )
-    }
-    let activation = try JSONDecoder().decode(
-        ActivateTab.self,
-        from: Data(activationLine.utf8)
+    try sendMessage(
+        CommandResult(
+            requestId: forwarded.requestId ?? "",
+            command: "activate-tab",
+            sourceId: "source-1",
+            ok: true,
+            result: .object([:])
+        ),
+        to: host
     )
-    try expect(
-        activation.tabId == 2,
-        "Bridge must forward the requested tab id to the host."
-    )
-
-    try sendMessage(ActivationResult(tabId: 2, ok: true), to: host)
-    guard let resultLine = try readLine(from: tool, timeout: 1) else {
-        throw TestFailure(
-            description: "Bridge must relay activation results to tools."
-        )
-    }
-    let result = try JSONDecoder().decode(
+    guard let result = try readMessage(
         ActivationResult.self,
-        from: Data(resultLine.utf8)
-    )
+        from: tool
+    ) else {
+        throw TestFailure(
+            description: "Legacy consumers must receive activation results."
+        )
+    }
     try expect(
         result.tabId == 2 && result.ok,
-        "Bridge must relay the host activation result to tools."
+        "Translated legacy results must match the requested tab."
+    )
+}
+
+private func testBridgeReportsUnknownOutcomes() throws {
+    let socketPath = "/tmp/nostos-swift-unknown-\(getpid()).sock"
+    defer {
+        try? FileManager.default.removeItem(atPath: socketPath)
+    }
+
+    let bridge = TabBridge(socketPath: socketPath)
+    try bridge.start()
+    defer { bridge.stop() }
+
+    let host = try connectClient(to: socketPath)
+    try sendMessage(producerHello(sourceId: "source-1"), to: host)
+    _ = try readMessage(HelloResultMessage.self, from: host)
+    try sendMessage(
+        TabsSnapshot(
+            type: "tabs-snapshot",
+            sourceId: "source-1",
+            profileId: "profile-1",
+            revision: 1,
+            generatedAt: 1,
+            activeTabId: 1,
+            tabs: [tab(id: 1, active: true), tab(id: 2)]
+        ),
+        to: host
+    )
+
+    let tool = try connectClient(to: socketPath)
+    defer { Darwin.close(tool) }
+    try sendMessage(consumerHello(), to: tool)
+    _ = try readMessage(HelloResultMessage.self, from: tool)
+    _ = try readMessage(TabsSnapshot.self, from: tool)
+
+    try sendMessage(
+        ActivateTab(tabId: 2, requestId: "request-x", sourceId: "source-1"),
+        to: tool
+    )
+    guard try readMessage(ActivateTab.self, from: host) != nil else {
+        throw TestFailure(description: "Bridge must dispatch the command.")
+    }
+
+    Darwin.close(host)
+    guard let result = try readMessage(CommandResult.self, from: tool) else {
+        throw TestFailure(
+            description: "Bridge must report unknown outcomes when the source drops."
+        )
+    }
+    try expect(
+        !result.ok && result.error?.code == "outcome-unknown",
+        "A disconnected producer must yield an outcome-unknown error."
     )
 }
 
@@ -580,8 +930,13 @@ private func testBridgeRoundTrip() throws {
         RunLoop.main.run(until: Date().addingTimeInterval(0.01))
     }
     try expect(
-        receivedSnapshot == sentSnapshot,
+        receivedSnapshot?.tabs == sentSnapshot.tabs,
         "Bridge must decode snapshots from the native host."
+    )
+    try expect(
+        receivedSnapshot?.sourceId != nil
+            && receivedSnapshot?.revision == 1,
+        "Bridge must assign source identity to version 0 producers."
     )
 
     let preview = TabPreview(
@@ -657,8 +1012,9 @@ private func testBridgeRoundTrip() throws {
     ) as? [String: Any]
     try expect(
         responseObject?["type"] as? String == "activate-tab"
-            && responseObject?["tabId"] as? Int == 2,
-        "Bridge activation request must use the shared protocol."
+            && responseObject?["tabId"] as? Int == 2
+            && responseObject?["requestId"] == nil,
+        "Version 0 producers must receive the legacy activation shape."
     )
 }
 
@@ -723,6 +1079,10 @@ private func testBridgeAcceptsImagesBeforeFirstSnapshot() throws {
     try expect(
         receivedSnapshot != nil,
         "Bridge must decode a snapshot from a reconnecting host."
+    )
+    try expect(
+        receivedSnapshot?.sourceId != nil,
+        "Bridge must stamp identity onto early legacy snapshots."
     )
     try expect(
         receivedPreview?.tabId == 1,
@@ -806,7 +1166,11 @@ do {
     try testFaviconStoreMatchesCurrentPage()
     try testBridgeRoundTrip()
     try testBridgeAcceptsImagesBeforeFirstSnapshot()
-    try testBridgeServesToolClients()
+    try testBridgeServesV1ToolClients()
+    try testBridgeRoutesResultsOnlyToOrigin()
+    try testBridgeTranslatesLegacyProducers()
+    try testBridgeTranslatesLegacyConsumers()
+    try testBridgeReportsUnknownOutcomes()
     try testKeyboardRouting()
     print("Swift switcher model tests passed.")
 } catch {

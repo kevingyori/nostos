@@ -1,6 +1,10 @@
 use serde::Deserialize;
 use serde_json::Value;
 
+/// The protocol version this CLI implements. Version 0 is the legacy
+/// unversioned message set; version 1 is the hello protocol.
+pub const PROTOCOL_VERSION: u32 = 1;
+
 #[allow(dead_code)]
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -17,6 +21,8 @@ pub struct TabSummary {
     pub last_accessed: f64,
 }
 
+/// A tab snapshot. The identity fields are optional so snapshots from a
+/// version 0 app still parse.
 #[allow(dead_code)]
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -24,6 +30,9 @@ pub struct Snapshot {
     pub generated_at: f64,
     pub active_tab_id: Option<i64>,
     pub tabs: Vec<TabSummary>,
+    pub source_id: Option<String>,
+    pub profile_id: Option<String>,
+    pub revision: Option<i64>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -32,6 +41,33 @@ pub struct ActivationResult {
     pub tab_id: i64,
     pub ok: bool,
     pub error: Option<String>,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HelloResult {
+    pub ok: bool,
+    pub version: Option<u32>,
+    pub error: Option<ProtocolError>,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CommandResult {
+    pub request_id: String,
+    pub command: String,
+    pub source_id: Option<String>,
+    pub ok: bool,
+    pub error: Option<ProtocolError>,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Deserialize)]
+pub struct ProtocolError {
+    pub code: String,
+    pub message: String,
 }
 
 pub fn parse_snapshot(value: &Value) -> Option<Snapshot> {
@@ -48,6 +84,79 @@ pub fn parse_activation_result(value: &Value) -> Option<ActivationResult> {
     serde_json::from_value(value.clone()).ok()
 }
 
+pub fn parse_hello_result(value: &Value) -> Option<HelloResult> {
+    if message_type(value) != Some("hello-result") {
+        return None;
+    }
+    serde_json::from_value(value.clone()).ok()
+}
+
+pub fn parse_command_result(value: &Value) -> Option<CommandResult> {
+    if message_type(value) != Some("command-result") {
+        return None;
+    }
+    serde_json::from_value(value.clone()).ok()
+}
+
+/// A per-process client instance id, for example `nostos-1f6c...`.
+pub fn instance_id() -> String {
+    format!("nostos-{}", hex(&random_bytes()))
+}
+
+/// A client-generated ULID for correlating commands on one connection.
+pub fn request_id() -> String {
+    let mut bytes = random_bytes();
+    let millis = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis() as u64)
+        .unwrap_or(0);
+    bytes[..6].copy_from_slice(&millis.to_be_bytes()[2..]);
+    encode_ulid(bytes)
+}
+
 fn message_type(value: &Value) -> Option<&str> {
     value.get("type")?.as_str()
+}
+
+fn random_bytes() -> [u8; 16] {
+    let mut bytes = [0u8; 16];
+    if std::fs::File::open("/dev/urandom")
+        .and_then(|mut file| std::io::Read::read_exact(&mut file, &mut bytes))
+        .is_ok()
+    {
+        return bytes;
+    }
+    // /dev/urandom is always present on macOS; this only keeps the id unique
+    // if it cannot be opened.
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_nanos())
+        .unwrap_or(0);
+    let seed = nanos ^ ((std::process::id() as u128) << 64) ^ (bytes.as_ptr() as usize as u128);
+    for (index, byte) in bytes.iter_mut().enumerate() {
+        *byte = (seed >> ((index * 8) % 128)) as u8;
+    }
+    bytes
+}
+
+fn hex(bytes: &[u8]) -> String {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut output = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        output.push(DIGITS[(byte >> 4) as usize] as char);
+        output.push(DIGITS[(byte & 0x0f) as usize] as char);
+    }
+    output
+}
+
+/// Encodes 16 bytes as 26 Crockford base32 characters, the ULID form.
+fn encode_ulid(bytes: [u8; 16]) -> String {
+    const ALPHABET: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+    let mut value = u128::from_be_bytes(bytes);
+    let mut output = [0u8; 26];
+    for slot in output.iter_mut().rev() {
+        *slot = ALPHABET[(value & 0x1f) as usize];
+        value >>= 5;
+    }
+    String::from_utf8(output.to_vec()).expect("the ULID alphabet is ASCII")
 }

@@ -6,6 +6,7 @@ OUTPUT_PATH="$SCRIPT_DIR/.build/model-tests"
 
 mkdir -p "$(dirname -- "$OUTPUT_PATH")"
 swiftc \
+    "$SCRIPT_DIR/Sources/Protocol.swift" \
     "$SCRIPT_DIR/Sources/Models.swift" \
     "$SCRIPT_DIR/Sources/PointerHoverGate.swift" \
     "$SCRIPT_DIR/Sources/PreviewImageStore.swift" \
@@ -18,7 +19,7 @@ swiftc \
 
 swift build \
     --package-path "$SCRIPT_DIR" \
-    --product NostosNativeHost >/dev/null
+    --product NostosNativeHost
 BIN_PATH=$(swift build \
     --package-path "$SCRIPT_DIR" \
     --show-bin-path)
