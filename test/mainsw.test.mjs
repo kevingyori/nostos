@@ -157,6 +157,30 @@ test("service worker sends every tab in MRU order and activates requests", async
     typeof sent.at(-1).tabs[0].previewCapturedAt,
     "number"
   );
+
+  // Revisiting a tab whose preview is fresh must not capture again.
+  onActivated.emit({ tabId: 20, windowId: 2 });
+  await new Promise((resolve) => setTimeout(resolve, 800));
+  assert.equal(
+    captures.length,
+    1,
+    "A fresh preview must suppress the capture on the next activation."
+  );
+
+  // Once the preview is stale, the next activation must capture again.
+  const realNow = Date.now;
+  Date.now = () => realNow() + 31_000;
+  try {
+    onActivated.emit({ tabId: 20, windowId: 2 });
+    await new Promise((resolve) => setTimeout(resolve, 800));
+  } finally {
+    Date.now = realNow;
+  }
+  assert.equal(
+    captures.length,
+    2,
+    "A stale preview must be refreshed on the next activation."
+  );
   const faviconMessages = sent.filter(
     (message) => message.type === "tab-favicon"
   );
@@ -192,7 +216,7 @@ test("service worker sends every tab in MRU order and activates requests", async
   );
   assert.equal(
     captures.length,
-    1,
+    2,
     "Rapid switching must defer capture until the active tab is idle"
   );
   onRemoved.emit(20);

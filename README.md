@@ -117,7 +117,9 @@ until their first activation.
 
 Previews are kept in memory only, limited to the 20 most recent tabs, and are
 never written to disk. Capture waits until a tab has stayed active for 750 ms,
-so rapid Control+Tab runs stay on the lightweight switching path.
+so rapid Control+Tab runs stay on the lightweight switching path. A tab whose
+preview is less than 30 seconds old is not captured again, so revisiting a
+recent tab never pays the capture cost.
 
 ## Troubleshooting
 

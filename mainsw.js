@@ -2,6 +2,7 @@ const NATIVE_HOST_NAME = "com.nostos.switcher";
 const SNAPSHOT_DELAY_MS = 35;
 const CAPTURE_DELAY_MS = 750;
 const CAPTURE_MIN_INTERVAL_MS = 550;
+const PREVIEW_MAX_AGE_MS = 30_000;
 const PREVIEW_TAB_LIMIT = 20;
 const MAX_SNAPSHOT_TABS = 50;
 const PREVIEW_QUALITY = 45;
@@ -291,7 +292,17 @@ async function ensureTabFavicon(tab) {
   }
 }
 
+function hasFreshPreview(tabId) {
+  const preview = previewCache.get(tabId);
+  return preview !== undefined
+    && Date.now() - preview.capturedAt < PREVIEW_MAX_AGE_MS;
+}
+
 async function captureTabPreview(tabId, windowId) {
+  if (hasFreshPreview(tabId)) {
+    return;
+  }
+
   lastCaptureStartedAt = Date.now();
   try {
     const tabBeforeCapture = await chrome.tabs.get(tabId);
@@ -325,6 +336,10 @@ async function captureTabPreview(tabId, windowId) {
 }
 
 function scheduleTabCapture(tabId, windowId) {
+  if (hasFreshPreview(tabId)) {
+    return;
+  }
+
   pendingCapture = { tabId, windowId };
   if (captureTimer !== null) {
     clearTimeout(captureTimer);
