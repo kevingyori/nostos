@@ -87,11 +87,11 @@ final class SwitcherPanel: NSPanel {
     }
 
     func update(preview: TabPreviewImage) {
-        model.update(preview: preview)
+        model.update(preview: preview, notify: isVisible)
     }
 
     func update(favicon: TabFaviconImage) {
-        model.update(favicon: favicon)
+        model.update(favicon: favicon, notify: isVisible)
     }
 
     private func currentScreen() -> NSScreen? {
@@ -127,22 +127,29 @@ private final class SwitcherPanelModel: ObservableObject {
         faviconStore.update(state: state)
     }
 
-    func update(preview: TabPreviewImage) {
+    func update(preview: TabPreviewImage, notify: Bool) {
         guard previewStore.update(preview: preview) else {
             return
         }
-        objectWillChange.send()
+        // Images must still land in the store while the panel is closed so
+        // the next show renders them, but a hidden panel has nothing to
+        // redraw.
+        if notify {
+            objectWillChange.send()
+        }
     }
 
     func previewImage(for tab: TabSummary) -> NSImage? {
         previewStore.image(for: tab)
     }
 
-    func update(favicon: TabFaviconImage) {
+    func update(favicon: TabFaviconImage, notify: Bool) {
         guard faviconStore.update(favicon: favicon) else {
             return
         }
-        objectWillChange.send()
+        if notify {
+            objectWillChange.send()
+        }
     }
 
     func faviconImage(for tab: TabSummary) -> NSImage? {

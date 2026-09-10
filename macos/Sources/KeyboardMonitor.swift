@@ -7,9 +7,27 @@ final class KeyboardMonitor {
     private let controller: SwitcherController
     private var eventTap: CFMachPort?
     private var runLoopSource: CFRunLoopSource?
+    private var frontmostObserver: NSObjectProtocol?
+    private var isChromeFrontmostCached = false
 
     init(controller: SwitcherController) {
         self.controller = controller
+        isChromeFrontmostCached = Self.chromeIsFrontmost()
+        frontmostObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didActivateApplicationNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] notification in
+            self?.updateFrontmostApplication(notification: notification)
+        }
+    }
+
+    deinit {
+        if let frontmostObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(
+                frontmostObserver
+            )
+        }
     }
 
     var isTrusted: Bool {
@@ -25,6 +43,7 @@ final class KeyboardMonitor {
 
     @discardableResult
     func start() -> Bool {
+        isChromeFrontmostCached = Self.chromeIsFrontmost()
         guard isTrusted else {
             tearDownEventTap()
             onTrustChanged?(false)
@@ -125,7 +144,7 @@ final class KeyboardMonitor {
             controlPressed: flags.contains(.maskControl),
             shiftPressed: flags.contains(.maskShift),
             isSwitching: controller.state.isSwitching,
-            isChromeFrontmost: isChromeFrontmost()
+            isChromeFrontmost: isChromeFrontmostCached
         )
 
         switch intent {
@@ -147,7 +166,18 @@ final class KeyboardMonitor {
         return Unmanaged.passUnretained(event)
     }
 
-    private func isChromeFrontmost() -> Bool {
+    private func updateFrontmostApplication(notification: Notification) {
+        if let application = notification.userInfo?[
+            NSWorkspace.applicationUserInfoKey
+        ] as? NSRunningApplication {
+            isChromeFrontmostCached =
+                application.bundleIdentifier == "com.google.Chrome"
+        } else {
+            isChromeFrontmostCached = Self.chromeIsFrontmost()
+        }
+    }
+
+    private static func chromeIsFrontmost() -> Bool {
         NSWorkspace.shared.frontmostApplication?.bundleIdentifier
             == "com.google.Chrome"
     }
