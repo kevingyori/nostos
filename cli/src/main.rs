@@ -2,6 +2,7 @@ mod bridge;
 mod protocol;
 
 use std::env;
+use std::io::Write;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -58,8 +59,21 @@ enum Command {
 
 fn main() {
     if let Err(error) = run() {
-        eprintln!("nostos: {error}");
+        let _ = writeln!(std::io::stderr(), "nostos: {error}");
         std::process::exit(1);
+    }
+}
+
+fn write_stdout(output: &str) -> Result<()> {
+    let mut stdout = std::io::stdout().lock();
+    match stdout.write_all(output.as_bytes()) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::BrokenPipe => {
+            std::process::exit(0);
+        }
+        Err(error) => Err(CliError::new(format!(
+            "Could not write output: {error}"
+        ))),
     }
 }
 
@@ -67,8 +81,7 @@ fn run() -> Result<()> {
     let args: Vec<String> = env::args().skip(1).collect();
     match parse_args(&args)? {
         Command::Help => {
-            print!("{HELP}");
-            Ok(())
+            write_stdout(HELP)
         }
         Command::List { json } => run_list(json),
         Command::Switch { selector, force_id } => run_switch(&selector, force_id),
@@ -138,9 +151,9 @@ fn run_list(json: bool) -> Result<()> {
     if json {
         let output = serde_json::to_string_pretty(&snapshot.raw)
             .map_err(|error| CliError::new(format!("Could not encode the snapshot: {error}")))?;
-        println!("{output}");
+        write_stdout(&format!("{output}\n"))?;
     } else {
-        print_tabs(snapshot);
+        print_tabs(snapshot)?;
     }
     Ok(())
 }
@@ -158,7 +171,10 @@ fn run_switch(selector: &str, force_id: bool) -> Result<()> {
         }
     };
     bridge.activate(resolved.id, timeout)?;
-    println!("Switched to {} ({})", resolved.title, resolved.host);
+    write_stdout(&format!(
+        "Switched to {} ({})\n",
+        resolved.title, resolved.host
+    ))?;
     Ok(())
 }
 
@@ -242,7 +258,7 @@ fn resolve_tab<'a>(
     Ok(matches[0].0)
 }
 
-fn print_tabs(snapshot: &ConnectedSnapshot) {
+fn print_tabs(snapshot: &ConnectedSnapshot) -> Result<()> {
     let tabs = &snapshot.parsed.tabs;
     let width = tabs.len().to_string().len();
     let mut output = String::new();
@@ -260,7 +276,7 @@ fn print_tabs(snapshot: &ConnectedSnapshot) {
             width = width
         ));
     }
-    print!("{output}");
+    write_stdout(&output)
 }
 
 fn tab_title(tab: &TabSummary) -> String {
@@ -327,7 +343,7 @@ fn socket_path() -> Result<PathBuf> {
     let home = env::var_os("HOME").ok_or_else(|| {
         CliError::new("HOME is not set; set NOSTOS_SOCKET_PATH instead.")
     })?;
-    Ok(PathBuf::from(home).join(".nostos-switcher.sock"))
+    Ok(PathBuf::from(home).join(".nostos-switcher-swift.sock"))
 }
 
 fn command_timeout() -> Duration {

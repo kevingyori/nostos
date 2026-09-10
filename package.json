@@ -12,6 +12,7 @@
     "build:swift": "sh macos/build-app.sh",
     "cli": "npm run build:cli --silent && cli/target/release/nostos",
     "install-host": "npm run build --silent && node dist/src/install-native-host.js",
+    "install:app": "sh macos/install-app.sh",
     "swift": "sh macos/run-app.sh",
     "test:cli": "cargo test --manifest-path cli/Cargo.toml --quiet",
     "test:swift": "sh macos/test.sh",

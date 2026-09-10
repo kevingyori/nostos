@@ -16,6 +16,9 @@ BIN_PATH=$(swift build \
     --package-path "$SCRIPT_DIR" \
     --configuration release \
     --show-bin-path)
+cargo build \
+    --manifest-path "$REPOSITORY_ROOT/cli/Cargo.toml" \
+    --release
 
 rm -rf "$APP_PATH"
 mkdir -p "$MACOS_PATH" "$HELPERS_PATH" "$EXTENSION_PATH"
@@ -26,13 +29,20 @@ for extension_file in manifest.json mainsw.js icon16.png icon48.png icon128.png;
 done
 cp "$BIN_PATH/NostosSwitcher" "$MACOS_PATH/NostosSwitcher"
 cp "$BIN_PATH/NostosNativeHost" "$HELPERS_PATH/NostosNativeHost"
+cp "$REPOSITORY_ROOT/cli/target/release/nostos" "$HELPERS_PATH/nostos"
 chmod 755 "$MACOS_PATH/NostosSwitcher"
 chmod 755 "$HELPERS_PATH/NostosNativeHost"
+chmod 755 "$HELPERS_PATH/nostos"
 codesign \
     --force \
     --sign "$CODESIGN_IDENTITY" \
     --identifier com.nostos.switcher.native-host \
     "$HELPERS_PATH/NostosNativeHost"
+codesign \
+    --force \
+    --sign "$CODESIGN_IDENTITY" \
+    --identifier com.nostos.switcher.cli \
+    "$HELPERS_PATH/nostos"
 codesign \
     --force \
     --sign "$CODESIGN_IDENTITY" \

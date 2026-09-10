@@ -416,6 +416,129 @@ private func connectClient(to socketPath: String) throws -> Int32 {
     return descriptor
 }
 
+private func sendLine(_ line: String, to descriptor: Int32) throws {
+    var data = Data(line.utf8)
+    data.append(0x0A)
+    let writeResult = data.withUnsafeBytes {
+        Darwin.write(descriptor, $0.baseAddress, data.count)
+    }
+    try expect(
+        writeResult == data.count,
+        "Test client must send a complete message."
+    )
+}
+
+private func sendMessage<Message: Encodable>(
+    _ message: Message,
+    to descriptor: Int32
+) throws {
+    let data = try JSONEncoder().encode(message)
+    try sendLine(String(decoding: data, as: UTF8.self), to: descriptor)
+}
+
+private func readLine(
+    from descriptor: Int32,
+    timeout: TimeInterval
+) throws -> String? {
+    var buffer = Data()
+    let deadline = Date().addingTimeInterval(timeout)
+    while Date() < deadline {
+        var pollDescriptor = pollfd(
+            fd: descriptor,
+            events: Int16(POLLIN),
+            revents: 0
+        )
+        let pollResult = Darwin.poll(&pollDescriptor, 1, 50)
+        if pollResult > 0,
+           pollDescriptor.revents & Int16(POLLIN) != 0 {
+            var chunk = [UInt8](repeating: 0, count: 4_096)
+            let count = Darwin.read(descriptor, &chunk, chunk.count)
+            if count > 0 {
+                buffer.append(contentsOf: chunk.prefix(count))
+            }
+            if let newline = buffer.firstIndex(of: 0x0A) {
+                return String(decoding: buffer[..<newline], as: UTF8.self)
+            }
+        }
+    }
+    return nil
+}
+
+private func testBridgeServesToolClients() throws {
+    let socketPath = "/tmp/nostos-swift-tool-\(getpid()).sock"
+    defer {
+        try? FileManager.default.removeItem(atPath: socketPath)
+    }
+
+    let bridge = TabBridge(socketPath: socketPath)
+    var receivedSnapshot: TabsSnapshot?
+    bridge.onSnapshot = { receivedSnapshot = $0 }
+    try bridge.start()
+    defer { bridge.stop() }
+
+    let host = try connectClient(to: socketPath)
+    defer { Darwin.close(host) }
+    let sentSnapshot = snapshot(tabCount: 3, activeTabId: 1)
+    try sendMessage(sentSnapshot, to: host)
+
+    let snapshotDeadline = Date().addingTimeInterval(1)
+    while receivedSnapshot == nil && Date() < snapshotDeadline {
+        RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+    }
+    try expect(
+        receivedSnapshot == sentSnapshot,
+        "Bridge must accept the host snapshot before serving tools."
+    )
+
+    let tool = try connectClient(to: socketPath)
+    defer { Darwin.close(tool) }
+    try sendLine(#"{"type":"cli-hello"}"#, to: tool)
+
+    guard let replayLine = try readLine(from: tool, timeout: 1) else {
+        throw TestFailure(
+            description: "Bridge must replay the latest snapshot to tools."
+        )
+    }
+    let replay = try JSONDecoder().decode(
+        TabsSnapshot.self,
+        from: Data(replayLine.utf8)
+    )
+    try expect(
+        replay == sentSnapshot,
+        "Bridge must replay the source snapshot to tool clients."
+    )
+
+    try sendMessage(ActivateTab(tabId: 2), to: tool)
+    guard let activationLine = try readLine(from: host, timeout: 1) else {
+        throw TestFailure(
+            description: "Bridge must forward tool activations to the host."
+        )
+    }
+    let activation = try JSONDecoder().decode(
+        ActivateTab.self,
+        from: Data(activationLine.utf8)
+    )
+    try expect(
+        activation.tabId == 2,
+        "Bridge must forward the requested tab id to the host."
+    )
+
+    try sendMessage(ActivationResult(tabId: 2, ok: true), to: host)
+    guard let resultLine = try readLine(from: tool, timeout: 1) else {
+        throw TestFailure(
+            description: "Bridge must relay activation results to tools."
+        )
+    }
+    let result = try JSONDecoder().decode(
+        ActivationResult.self,
+        from: Data(resultLine.utf8)
+    )
+    try expect(
+        result.tabId == 2 && result.ok,
+        "Bridge must relay the host activation result to tools."
+    )
+}
+
 private func testBridgeRoundTrip() throws {
     let socketPath = "/tmp/nostos-swift-test-\(getpid()).sock"
     defer {
@@ -683,6 +806,7 @@ do {
     try testFaviconStoreMatchesCurrentPage()
     try testBridgeRoundTrip()
     try testBridgeAcceptsImagesBeforeFirstSnapshot()
+    try testBridgeServesToolClients()
     try testKeyboardRouting()
     print("Swift switcher model tests passed.")
 } catch {

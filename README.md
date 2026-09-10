@@ -102,6 +102,8 @@ incoming updates are applied the next time you open it.
 
 - The first line reports **Chrome connected** or **Waiting for Chrome**.
 - **Install Chrome Extension...** reinstalls the bundled extension and host.
+- **Install Command Line Tool...** links the bundled `nostos` CLI into
+  `/usr/local/bin` or `~/.local/bin`.
 - **Grant Accessibility Access...** opens the matching System Settings page.
 - **Maximum Tabs** picks how many recent tabs appear: 5, 10, 15, or 20. New
   installs start at 5 and your choice is remembered.
@@ -146,6 +148,7 @@ CLI.
 npm install           # Node tooling for the native host and tests
 npm run build:cli     # writes cli/target/release/nostos
 npm run build:swift   # writes dist/Nostos.app
+npm run install:app   # builds and copies Nostos.app to /Applications
 npm run swift         # launches dist/Nostos.app, building it first if missing
 npm test              # Node, Rust, and Swift test suites
 ```
@@ -175,9 +178,10 @@ Reload the extension once after registering a development host.
 
 ### CLI
 
-The repository also ships a command-line client written in Rust under `cli/`.
-It needs the Node development host above because the bundled Swift host only
-serves the menu-bar app:
+Nostos ships a `nostos` command line client, the Rust crate under `cli/`. It
+talks to the running Nostos app, which serves snapshots from memory and relays
+tab actions through its native host. In development, run the app
+(`npm run swift`) with the Node development host installed, then:
 
 ```sh
 npm run cli -- list
@@ -190,12 +194,11 @@ a case-insensitive substring of a tab's title or URL; an ambiguous match prints
 the candidates and exits nonzero. `list --json` prints the full snapshot for
 scripts.
 
-Commands are one-shot: each one starts the socket at
-`~/.nostos-switcher.sock`, takes the latest snapshot from the native host, and
-exits. If no command is running, the native process holds the latest snapshot
-and delivers it when the next one starts. Commands wait three seconds before
-reporting that Chrome is not connected; set `NOSTOS_TIMEOUT_MS` to change that.
-The CLI and the menu-bar app can run at the same time.
+Commands are one-shot: each connects to the app, reads its latest snapshot, and
+exits. Commands wait three seconds before reporting that Nostos or Chrome is
+not running; set `NOSTOS_TIMEOUT_MS` to change that. The app's menu has
+**Install Command Line Tool...**, which links the bundled binary into
+`/usr/local/bin` (or `~/.local/bin` when `/usr/local/bin` is not writable).
 
 ### Architecture
 
@@ -203,14 +206,14 @@ Three processes run independently:
 
 1. The Chrome extension publishes complete most-recently-used snapshots and
    activates tabs.
-2. A native messaging host bridges Chrome to local Unix sockets. The shipped
-   app uses a bundled Swift host; the repository also has a Node one for
-   development.
-3. The CLI and the native Swift menu-bar app consume the same protocol.
+2. A native messaging host bridges Chrome to the menu-bar app over
+   `~/.nostos-switcher-swift.sock`. The shipped app uses a bundled Swift host;
+   the repository also has a Node one for development.
+3. The menu-bar app serves snapshots from memory. The CLI connects to the app,
+   receives the latest snapshot, and sends tab actions back through it.
 
-The Node bridge connects to `~/.nostos-switcher.sock` for the CLI and
-`~/.nostos-switcher-swift.sock` for the menu-bar app, broadcasts snapshots to
-both, and accepts activation requests from either.
+The app forwards CLI tab actions to its native host and relays results back, so
+the CLI never talks to a native host directly.
 
 ### Message interface
 
@@ -263,7 +266,15 @@ local image data:
 }
 ```
 
-Either switcher requests activation with:
+A CLI connection identifies itself with:
+
+```json
+{ "type": "cli-hello" }
+```
+
+The app replies with its latest snapshot and relays `activation-result`
+messages to every CLI connection. The menu-bar app and the CLI request
+activation with:
 
 ```json
 { "type": "activate-tab", "tabId": 123 }

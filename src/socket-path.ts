@@ -4,7 +4,7 @@ import { delimiter, join } from "node:path";
 export function getSocketPath(): string {
   return (
     process.env.NOSTOS_SOCKET_PATH ??
-    join(homedir(), ".nostos-switcher.sock")
+    join(homedir(), ".nostos-switcher-swift.sock")
   );
 }
 
@@ -16,8 +16,5 @@ export function getConsumerSocketPaths(): string[] {
     return process.env.NOSTOS_SOCKET_PATHS.split(delimiter).filter(Boolean);
   }
 
-  return [
-    getSocketPath(),
-    join(homedir(), ".nostos-switcher-swift.sock")
-  ];
+  return [getSocketPath()];
 }

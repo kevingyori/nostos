@@ -148,6 +148,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    @objc private func installCommandLineTool() {
+        do {
+            let destination = try CommandLineToolInstaller.install()
+            let alert = NSAlert()
+            alert.alertStyle = .informational
+            alert.messageText = "Command line tool installed"
+            alert.informativeText = """
+                Run "nostos list" and "nostos switch <tab>" from Terminal or \
+                an agent. The tool is linked at \(destination.path).
+                """
+            alert.addButton(withTitle: "OK")
+            NSApp.activate(ignoringOtherApps: true)
+            alert.runModal()
+        } catch {
+            presentError(
+                title: "Command line tool installation failed",
+                error: error
+            )
+        }
+    }
+
     private func configureMenuBar() {
         statusItem = NSStatusBar.system.statusItem(
             withLength: NSStatusItem.squareLength
@@ -174,6 +195,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         )
         installExtensionItem.target = self
         menu.addItem(installExtensionItem)
+
+        let installToolItem = NSMenuItem(
+            title: "Install Command Line Tool...",
+            action: #selector(installCommandLineTool),
+            keyEquivalent: ""
+        )
+        installToolItem.target = self
+        menu.addItem(installToolItem)
 
         trustMenuItem = NSMenuItem(
             title: "Grant Accessibility Access...",

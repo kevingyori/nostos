@@ -41,6 +41,7 @@ final class TabBridge {
         var buffer = Data()
         var latestSnapshot: TabsSnapshot?
         var updateSequence = 0
+        var isTool = false
 
         init(source: DispatchSourceRead) {
             self.source = source
@@ -127,16 +128,7 @@ final class TabBridge {
                   self.clients[descriptor] != nil else {
                 return
             }
-
-            do {
-                var payload = try self.encoder.encode(
-                    ActivateTab(tabId: tabId)
-                )
-                payload.append(0x0A)
-                try self.write(payload, to: descriptor)
-            } catch {
-                self.disconnectClient(descriptor)
-            }
+            self.sendActivate(tabId: tabId, to: descriptor)
         }
     }
 
@@ -280,6 +272,7 @@ final class TabBridge {
                 }
                 if sourceClientDescriptor == descriptor {
                     notifySnapshot(snapshot)
+                    broadcast(snapshot: snapshot)
                 }
             case let .preview(preview):
                 guard acceptsImages(from: descriptor),
@@ -308,6 +301,27 @@ final class TabBridge {
                         image: image
                     )
                 )
+            case .cliHello:
+                client.isTool = true
+                if let snapshot = latestSourceSnapshot() {
+                    send(snapshot: snapshot, to: descriptor)
+                }
+            case let .activateTab(request):
+                if let source = sourceClientDescriptor,
+                   clients[source] != nil {
+                    sendActivate(tabId: request.tabId, to: source)
+                } else {
+                    send(
+                        activationResult: ActivationResult(
+                            tabId: request.tabId,
+                            ok: false,
+                            error: "Chrome is not connected."
+                        ),
+                        to: descriptor
+                    )
+                }
+            case let .activationResult(result):
+                broadcast(activationResult: result)
             case .ignored:
                 continue
             }
@@ -342,6 +356,59 @@ final class TabBridge {
             notifySnapshot(snapshot)
         } else {
             notifyConnectionChanged(false)
+        }
+    }
+
+    private func latestSourceSnapshot() -> TabsSnapshot? {
+        guard let descriptor = sourceClientDescriptor else {
+            return nil
+        }
+        return clients[descriptor]?.latestSnapshot
+    }
+
+    private func sendActivate(tabId: Int, to descriptor: Int32) {
+        write(ActivateTab(tabId: tabId), to: descriptor)
+    }
+
+    private func send(snapshot: TabsSnapshot, to descriptor: Int32) {
+        write(snapshot, to: descriptor)
+    }
+
+    private func send(
+        activationResult: ActivationResult,
+        to descriptor: Int32
+    ) {
+        write(activationResult, to: descriptor)
+    }
+
+    private func broadcast(snapshot: TabsSnapshot) {
+        for descriptor in toolClientDescriptors() {
+            send(snapshot: snapshot, to: descriptor)
+        }
+    }
+
+    private func broadcast(activationResult: ActivationResult) {
+        for descriptor in toolClientDescriptors() {
+            send(activationResult: activationResult, to: descriptor)
+        }
+    }
+
+    private func toolClientDescriptors() -> [Int32] {
+        clients.compactMap { descriptor, client in
+            client.isTool ? descriptor : nil
+        }
+    }
+
+    private func write<Message: Encodable>(
+        _ message: Message,
+        to descriptor: Int32
+    ) {
+        do {
+            var payload = try encoder.encode(message)
+            payload.append(0x0A)
+            try write(payload, to: descriptor)
+        } catch {
+            disconnectClient(descriptor)
         }
     }
 
@@ -394,6 +461,9 @@ final class TabBridge {
         case snapshot(TabsSnapshot)
         case preview(TabPreview)
         case favicon(TabFavicon)
+        case cliHello
+        case activateTab(ActivateTab)
+        case activationResult(ActivationResult)
         case ignored
 
         private enum CodingKeys: String, CodingKey {
@@ -409,6 +479,14 @@ final class TabBridge {
                 self = .preview(try TabPreview(from: decoder))
             case "tab-favicon":
                 self = .favicon(try TabFavicon(from: decoder))
+            case "cli-hello":
+                self = .cliHello
+            case "activate-tab":
+                self = .activateTab(try ActivateTab(from: decoder))
+            case "activation-result":
+                self = .activationResult(
+                    try ActivationResult(from: decoder)
+                )
             default:
                 self = .ignored
             }

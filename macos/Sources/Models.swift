@@ -39,13 +39,27 @@ struct TabsSnapshot: Codable, Equatable {
     let tabs: [TabSummary]
 }
 
-struct ActivateTab: Encodable, Equatable {
+struct ActivateTab: Codable, Equatable {
     let type: String
     let tabId: Int
 
     init(tabId: Int) {
         type = "activate-tab"
         self.tabId = tabId
+    }
+}
+
+struct ActivationResult: Codable, Equatable {
+    let type: String
+    let tabId: Int
+    let ok: Bool
+    let error: String?
+
+    init(tabId: Int, ok: Bool, error: String? = nil) {
+        type = "activation-result"
+        self.tabId = tabId
+        self.ok = ok
+        self.error = error
     }
 }
 
