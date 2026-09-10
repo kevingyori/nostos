@@ -1,6 +1,7 @@
 export const NATIVE_HOST_NAME = "com.nostos.switcher";
 export const MAX_HOST_TO_CHROME_MESSAGE_BYTES = 1024 * 1024;
 export const MAX_CHROME_TO_HOST_MESSAGE_BYTES = 0xffffffff;
+export const MAX_JSON_LINE_BYTES = 8 * 1024 * 1024;
 
 export interface TabSummary {
   id: number;
@@ -86,22 +87,43 @@ export class NativeMessageDecoder {
 }
 
 export class JsonLineDecoder {
-  private buffered = "";
+  private buffered: Buffer = Buffer.alloc(0);
+
+  constructor(private readonly maxLineBytes = MAX_JSON_LINE_BYTES) {}
 
   push(chunk: Buffer): unknown[] {
-    this.buffered += chunk.toString("utf8");
+    this.buffered =
+      this.buffered.length === 0
+        ? chunk
+        : Buffer.concat([this.buffered, chunk]);
     const messages: unknown[] = [];
 
     while (true) {
-      const newlineIndex = this.buffered.indexOf("\n");
+      const newlineIndex = this.buffered.indexOf(0x0a);
       if (newlineIndex === -1) {
+        if (this.buffered.length > this.maxLineBytes) {
+          throw new Error(
+            `JSON line is ${this.buffered.length} bytes without a newline; maximum is ${this.maxLineBytes}.`
+          );
+        }
         return messages;
       }
+      if (newlineIndex > this.maxLineBytes) {
+        throw new Error(
+          `JSON line is ${newlineIndex} bytes; maximum is ${this.maxLineBytes}.`
+        );
+      }
 
-      const line = this.buffered.slice(0, newlineIndex);
-      this.buffered = this.buffered.slice(newlineIndex + 1);
+      // A newline byte can never appear inside a UTF-8 multibyte sequence,
+      // so every complete line decodes cleanly even when chunks split
+      // characters apart.
+      const line = this.buffered.subarray(0, newlineIndex);
+      this.buffered = this.buffered.subarray(newlineIndex + 1);
       if (line.length > 0) {
-        messages.push(JSON.parse(line));
+        const text = line.toString("utf8");
+        if (text.trim().length > 0) {
+          messages.push(JSON.parse(text));
+        }
       }
     }
   }
