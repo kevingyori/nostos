@@ -390,6 +390,32 @@ private func testFaviconStoreMatchesCurrentPage() throws {
     )
 }
 
+private func connectClient(to socketPath: String) throws -> Int32 {
+    let descriptor = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
+    try expect(descriptor >= 0, "Test client socket must open.")
+
+    var address = sockaddr_un()
+    address.sun_len = UInt8(MemoryLayout<sockaddr_un>.size)
+    address.sun_family = sa_family_t(AF_UNIX)
+    let pathBytes = Array(socketPath.utf8CString)
+    withUnsafeMutableBytes(of: &address.sun_path) { destination in
+        pathBytes.withUnsafeBytes { source in
+            destination.copyBytes(from: source)
+        }
+    }
+    let connectResult = withUnsafePointer(to: &address) { pointer in
+        pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+            Darwin.connect(
+                descriptor,
+                $0,
+                socklen_t(MemoryLayout<sockaddr_un>.size)
+            )
+        }
+    }
+    try expect(connectResult == 0, "Test client must connect to bridge.")
+    return descriptor
+}
+
 private func testBridgeRoundTrip() throws {
     let socketPath = "/tmp/nostos-swift-test-\(getpid()).sock"
     defer {
@@ -412,29 +438,8 @@ private func testBridgeRoundTrip() throws {
     try bridge.start()
     defer { bridge.stop() }
 
-    let descriptor = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
-    try expect(descriptor >= 0, "Test client socket must open.")
+    let descriptor = try connectClient(to: socketPath)
     defer { Darwin.close(descriptor) }
-
-    var address = sockaddr_un()
-    address.sun_len = UInt8(MemoryLayout<sockaddr_un>.size)
-    address.sun_family = sa_family_t(AF_UNIX)
-    let pathBytes = Array(socketPath.utf8CString)
-    withUnsafeMutableBytes(of: &address.sun_path) { destination in
-        pathBytes.withUnsafeBytes { source in
-            destination.copyBytes(from: source)
-        }
-    }
-    let connectResult = withUnsafePointer(to: &address) { pointer in
-        pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-            Darwin.connect(
-                descriptor,
-                $0,
-                socklen_t(MemoryLayout<sockaddr_un>.size)
-            )
-        }
-    }
-    try expect(connectResult == 0, "Test client must connect to bridge.")
 
     let sentSnapshot = snapshot(tabCount: 3, activeTabId: 1)
     var snapshotData = try JSONEncoder().encode(sentSnapshot)
@@ -534,6 +539,78 @@ private func testBridgeRoundTrip() throws {
     )
 }
 
+private func testBridgeAcceptsImagesBeforeFirstSnapshot() throws {
+    let socketPath = "/tmp/nostos-swift-early-images-\(getpid()).sock"
+    defer {
+        try? FileManager.default.removeItem(atPath: socketPath)
+    }
+
+    let bridge = TabBridge(socketPath: socketPath)
+    var receivedSnapshot: TabsSnapshot?
+    var receivedPreview: TabPreviewImage?
+    var receivedFavicon: TabFaviconImage?
+    bridge.onSnapshot = { receivedSnapshot = $0 }
+    bridge.onPreview = { receivedPreview = $0 }
+    bridge.onFavicon = { receivedFavicon = $0 }
+    try bridge.start()
+    defer { bridge.stop() }
+
+    let descriptor = try connectClient(to: socketPath)
+    defer { Darwin.close(descriptor) }
+
+    let messages = [
+        try JSONEncoder().encode(
+            TabPreview(
+                type: "tab-preview",
+                tabId: 1,
+                capturedAt: 42,
+                dataUrl: try imageDataUrl(width: 1_200, height: 800)
+            )
+        ),
+        try JSONEncoder().encode(
+            TabFavicon(
+                type: "tab-favicon",
+                tabId: 1,
+                pageUrl: "https://1.example.com",
+                dataUrl: try imageDataUrl(width: 32, height: 32)
+            )
+        ),
+        try JSONEncoder().encode(snapshot(tabCount: 3, activeTabId: 1))
+    ]
+    for message in messages {
+        var data = message
+        data.append(0x0A)
+        let writeResult = data.withUnsafeBytes {
+            Darwin.write(descriptor, $0.baseAddress, data.count)
+        }
+        try expect(
+            writeResult == data.count,
+            "Test client must send complete messages."
+        )
+    }
+
+    let deadline = Date().addingTimeInterval(1)
+    while (
+        receivedPreview == nil
+            || receivedFavicon == nil
+            || receivedSnapshot == nil
+    ) && Date() < deadline {
+        RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+    }
+    try expect(
+        receivedSnapshot != nil,
+        "Bridge must decode a snapshot from a reconnecting host."
+    )
+    try expect(
+        receivedPreview?.tabId == 1,
+        "Bridge must keep previews sent before the first snapshot."
+    )
+    try expect(
+        receivedFavicon?.tabId == 1,
+        "Bridge must keep favicons sent before the first snapshot."
+    )
+}
+
 private func testKeyboardRouting() throws {
     try expect(
         keyboardIntent(
@@ -605,6 +682,7 @@ do {
     try testPreviewStoreRetainsImageUntilReplacement()
     try testFaviconStoreMatchesCurrentPage()
     try testBridgeRoundTrip()
+    try testBridgeAcceptsImagesBeforeFirstSnapshot()
     try testKeyboardRouting()
     print("Swift switcher model tests passed.")
 } catch {

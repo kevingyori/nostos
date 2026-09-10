@@ -282,7 +282,7 @@ final class TabBridge {
                     notifySnapshot(snapshot)
                 }
             case let .preview(preview):
-                guard sourceClientDescriptor == descriptor,
+                guard acceptsImages(from: descriptor),
                       let image = decodePreviewImage(preview.dataUrl) else {
                     continue
                 }
@@ -294,7 +294,7 @@ final class TabBridge {
                     )
                 )
             case let .favicon(favicon):
-                guard sourceClientDescriptor == descriptor,
+                guard acceptsImages(from: descriptor),
                       let image = decodeDataUrlImage(
                         favicon.dataUrl,
                         maxPixelSize: Self.faviconMaxPixelSize
@@ -317,6 +317,13 @@ final class TabBridge {
                 client.buffer.startIndex..<consumedThrough
             )
         }
+    }
+
+    // A reconnecting native host resends cached previews and favicons
+    // before its first snapshot, so images may legitimately arrive from a
+    // client that has not been claimed as the source yet.
+    private func acceptsImages(from descriptor: Int32) -> Bool {
+        sourceClientDescriptor == nil || sourceClientDescriptor == descriptor
     }
 
     private func disconnectClient(_ descriptor: Int32) {
