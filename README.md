@@ -171,30 +171,29 @@ npm run install-host -- <extension-id>
 
 Reload the extension once after registering a development host.
 
-### Terminal switcher
+### CLI
 
-The repository also ships a terminal switcher, which needs the Node development
-host above because the bundled Swift host only serves the menu-bar app:
+The repository also ships a command-line client, which needs the Node
+development host above because the bundled Swift host only serves the menu-bar
+app:
 
 ```sh
-npm run cli
+npm run cli -- list
+npm run cli -- switch 2
 ```
 
-The current Chrome tab is marked with `*`, and the selection starts on the
-previously used tab.
+`list` prints open tabs most recently used first, one per line, with `*` on the
+active tab and a number that `switch` accepts. `switch` also takes a tab id or
+a case-insensitive substring of a tab's title or URL; an ambiguous match prints
+the candidates and exits nonzero. `list --json` prints the full snapshot for
+scripts.
 
-| Keys | Action |
-| --- | --- |
-| Up or `k` | Select previous tab |
-| Down or `j` | Select next tab |
-| Right or Space | Activate selected tab |
-| `q` or Ctrl+C | Quit |
-
-The Chrome-launched native messaging process and the interactive CLI are two
-modes of the same TypeScript app. They talk over `~/.nostos-switcher.sock`,
-which leaves the CLI's stdin free for key presses. If the CLI is not running,
-the native process holds the latest snapshot and delivers it when the CLI
-starts. The CLI and the menu-bar app can run at the same time.
+Commands are one-shot: each one starts the socket at
+`~/.nostos-switcher.sock`, takes the latest snapshot from the native host, and
+exits. If no command is running, the native process holds the latest snapshot
+and delivers it when the next one starts. Commands wait three seconds before
+reporting that Chrome is not connected; set `NOSTOS_TIMEOUT_MS` to change that.
+The CLI and the menu-bar app can run at the same time.
 
 ### Architecture
 
@@ -205,8 +204,7 @@ Three processes run independently:
 2. A native messaging host bridges Chrome to local Unix sockets. The shipped
    app uses a bundled Swift host; the repository also has a Node one for
    development.
-3. The terminal CLI and the native Swift menu-bar app consume the same
-   protocol.
+3. The CLI and the native Swift menu-bar app consume the same protocol.
 
 The Node bridge connects to `~/.nostos-switcher.sock` for the CLI and
 `~/.nostos-switcher-swift.sock` for the menu-bar app, broadcasts snapshots to

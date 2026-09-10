@@ -1,4 +1,3 @@
-import { emitKeypressEvents } from "node:readline";
 import {
   createConnection,
   createServer,
@@ -11,154 +10,395 @@ import {
   isActivationResult,
   isTabsSnapshot,
   JsonLineDecoder,
+  type ActivationResult,
+  type TabSummary,
   type TabsSnapshot
 } from "./protocol.js";
-import {
-  actionForKey,
-  initialSelection,
-  movedSelection
-} from "./navigation.js";
 import { getSocketPath } from "./socket-path.js";
 
-const socketPath = getSocketPath();
-const clients = new Set<Socket>();
-const clientSnapshots = new Map<Socket, TabsSnapshot>();
+const DEFAULT_TIMEOUT_MS = 3000;
+const SOCKET_RETRY_MS = 100;
 
-let server: Server;
-let sourceClient: Socket | null = null;
-let snapshot: TabsSnapshot | null = null;
-let selectedIndex = -1;
-let status = "Waiting for Chrome...";
-let shuttingDown = false;
+const socketPath = getSocketPath();
+const timeoutMs =
+  positiveNumber(process.env.NOSTOS_TIMEOUT_MS) ?? DEFAULT_TIMEOUT_MS;
+
+const HELP = `Nostos tab switcher
+
+Usage:
+  nostos list [--json]
+  nostos switch <selector> [--id]
+
+Commands:
+  list                 List open tabs, most recently used first
+  switch <selector>    Activate a tab
+
+Selectors:
+  2                    Tab numbered 2 in "nostos list" output
+  47                   A tab id when it is not a valid list number
+  gmail                A tab whose title or URL contains "gmail"
+
+Options:
+  --json               Print the full snapshot as JSON (list only)
+  --id                 Treat the selector as a tab id
+  -h, --help           Show this help
+`;
+
+class CliError extends Error {}
+
+type Command =
+  | { name: "help" }
+  | { name: "list"; json: boolean }
+  | { name: "switch"; selector: string; forceId: boolean };
+
+class Bridge {
+  private readonly snapshotWaiters = new Set<() => void>();
+  private readonly activationWaiters = new Map<
+    number,
+    (result: ActivationResult) => void
+  >();
+  private readonly connections = new Set<Socket>();
+  private server: Server | null = null;
+  private socket: Socket | null = null;
+  private snapshot: TabsSnapshot | null = null;
+  private error: Error | null = null;
+
+  async connect(): Promise<void> {
+    const deadline = Date.now() + timeoutMs;
+    while (!this.server) {
+      const server = createServer((socket) => this.accept(socket));
+      try {
+        await new Promise<void>((resolve, reject) => {
+          server.once("error", reject);
+          server.listen(socketPath, resolve);
+        });
+        this.server = server;
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "EADDRINUSE") {
+          throw error;
+        }
+        if (!(await socketIsActive())) {
+          await unlinkIfExists(socketPath);
+          continue;
+        }
+        if (Date.now() >= deadline) {
+          throw new CliError(
+            "Another Nostos command is already running. Try again in a moment."
+          );
+        }
+        await delay(SOCKET_RETRY_MS);
+      }
+    }
+  }
+
+  async waitForSnapshot(): Promise<TabsSnapshot> {
+    const deadline = Date.now() + timeoutMs;
+    while (true) {
+      if (this.snapshot) {
+        return this.snapshot;
+      }
+      if (this.error) {
+        throw this.error;
+      }
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) {
+        throw new CliError(
+          "Chrome is not connected. Open Chrome with the Nostos extension, then try again."
+        );
+      }
+      await this.waitForWake(remaining);
+    }
+  }
+
+  async activate(tab: TabSummary): Promise<void> {
+    const socket = this.socket;
+    if (!socket?.writable) {
+      throw new CliError(
+        "Chrome disconnected before the tab could be activated."
+      );
+    }
+
+    const pending = this.waitForActivation(tab.id);
+    socket.write(encodeJsonLine({ type: "activate-tab", tabId: tab.id }));
+    const result = await pending;
+    if (!result.ok) {
+      throw new CliError(
+        `Chrome could not switch tabs: ${result.error ?? "unknown error"}`
+      );
+    }
+  }
+
+  async close(): Promise<void> {
+    for (const connection of this.connections) {
+      connection.destroy();
+    }
+    this.connections.clear();
+    this.socket = null;
+    const server = this.server;
+    this.server = null;
+    if (server) {
+      try {
+        await unlinkIfExists(socketPath);
+      } finally {
+        await new Promise<void>((resolve) => server.close(() => resolve()));
+      }
+    }
+  }
+
+  private accept(socket: Socket): void {
+    this.connections.add(socket);
+    const decoder = new JsonLineDecoder();
+    socket.on("data", (chunk) => this.receive(socket, decoder, chunk));
+    socket.on("error", () => socket.destroy());
+    socket.on("close", () => {
+      this.connections.delete(socket);
+      if (this.socket === socket) {
+        this.socket = null;
+      }
+    });
+  }
+
+  private receive(
+    socket: Socket,
+    decoder: JsonLineDecoder,
+    chunk: Buffer
+  ): void {
+    let messages: unknown[];
+    try {
+      messages = decoder.push(chunk);
+    } catch (error) {
+      this.error = new CliError(
+        `The Nostos host sent invalid data: ${
+          error instanceof Error ? error.message : String(error)
+        }`
+      );
+      this.wakeSnapshotWaiters();
+      socket.destroy();
+      return;
+    }
+
+    for (const message of messages) {
+      if (isTabsSnapshot(message)) {
+        this.socket = socket;
+        this.snapshot = message;
+        this.wakeSnapshotWaiters();
+      } else if (isActivationResult(message)) {
+        const waiter = this.activationWaiters.get(message.tabId);
+        if (waiter) {
+          this.activationWaiters.delete(message.tabId);
+          waiter(message);
+        }
+      }
+    }
+  }
+
+  private waitForWake(ms: number): Promise<void> {
+    return new Promise((resolve) => {
+      let timer: NodeJS.Timeout;
+      const waiter = (): void => {
+        clearTimeout(timer);
+        resolve();
+      };
+      timer = setTimeout(() => {
+        this.snapshotWaiters.delete(waiter);
+        resolve();
+      }, ms);
+      this.snapshotWaiters.add(waiter);
+    });
+  }
+
+  private wakeSnapshotWaiters(): void {
+    for (const waiter of this.snapshotWaiters) {
+      waiter();
+    }
+    this.snapshotWaiters.clear();
+  }
+
+  private waitForActivation(tabId: number): Promise<ActivationResult> {
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.activationWaiters.delete(tabId);
+        reject(
+          new CliError(
+            "Chrome did not answer the switch request. Is the extension still running?"
+          )
+        );
+      }, timeoutMs);
+      this.activationWaiters.set(tabId, (result) => {
+        clearTimeout(timer);
+        resolve(result);
+      });
+    });
+  }
+}
+
+function parseArgs(args: string[]): Command {
+  if (args.length === 0) {
+    return { name: "list", json: false };
+  }
+
+  const [first, ...rest] = args;
+  if (first === "help" || first === "-h" || first === "--help") {
+    return { name: "help" };
+  }
+
+  if (first === "list") {
+    let json = false;
+    for (const arg of rest) {
+      if (arg === "--json") {
+        json = true;
+      } else if (arg === "-h" || arg === "--help") {
+        return { name: "help" };
+      } else {
+        throw new CliError(`Unknown option for "list": ${arg}`);
+      }
+    }
+    return { name: "list", json };
+  }
+
+  if (first === "switch") {
+    let forceId = false;
+    const selectors: string[] = [];
+    for (const arg of rest) {
+      if (arg === "--id") {
+        forceId = true;
+      } else if (arg === "-h" || arg === "--help") {
+        return { name: "help" };
+      } else if (arg.startsWith("-")) {
+        throw new CliError(`Unknown option for "switch": ${arg}`);
+      } else {
+        selectors.push(arg);
+      }
+    }
+    if (selectors.length !== 1) {
+      throw new CliError(
+        '"switch" needs exactly one tab selector. Run "nostos --help" for usage.'
+      );
+    }
+    return { name: "switch", selector: selectors[0]!, forceId };
+  }
+
+  throw new CliError(
+    `Unknown command: ${first}. Run "nostos --help" for usage.`
+  );
+}
+
+function resolveTab(
+  snapshot: TabsSnapshot,
+  selector: string,
+  forceId: boolean
+): TabSummary {
+  const trimmed = selector.trim();
+  if (trimmed.length === 0) {
+    throw new CliError('"switch" needs a non-empty tab selector.');
+  }
+
+  const numeric = /^\d+$/.test(trimmed);
+  if (forceId) {
+    if (!numeric) {
+      throw new CliError(`"${selector}" is not a tab id.`);
+    }
+    const id = Number(trimmed);
+    const tab = snapshot.tabs.find((candidate) => candidate.id === id);
+    if (!tab) {
+      throw new CliError(`No open tab has id ${id}.`);
+    }
+    return tab;
+  }
+
+  if (numeric) {
+    const number = Number(trimmed);
+    const indexed = snapshot.tabs[number - 1];
+    if (number >= 1 && indexed) {
+      return indexed;
+    }
+    const byId = snapshot.tabs.find((candidate) => candidate.id === number);
+    if (byId) {
+      return byId;
+    }
+    throw new CliError(
+      `There is no tab ${number}. Run "nostos list" to see the current tabs.`
+    );
+  }
+
+  const needle = trimmed.toLowerCase();
+  const matches = snapshot.tabs.filter((tab) =>
+    `${tab.title}\n${tab.url}`.toLowerCase().includes(needle)
+  );
+  if (matches.length === 0) {
+    throw new CliError(`No open tab matches "${selector}".`);
+  }
+  if (matches.length > 1) {
+    const lines = matches.map((tab) => {
+      const number = snapshot.tabs.indexOf(tab) + 1;
+      return `  ${number}  ${tabTitle(tab)} (${displayHost(tab.url)})`;
+    });
+    throw new CliError(
+      `"${selector}" matches ${matches.length} tabs:\n${lines.join("\n")}\n` +
+        "Use a number from the list or narrow the text."
+    );
+  }
+  return matches[0]!;
+}
+
+function printTabs(snapshot: TabsSnapshot): void {
+  const width = String(snapshot.tabs.length).length;
+  const lines = snapshot.tabs.map((tab, index) => {
+    const marker = tab.id === snapshot.activeTabId ? "*" : " ";
+    const number = String(index + 1).padStart(width);
+    return `${marker} ${number}  ${tabTitle(tab)} (${displayHost(tab.url)})`;
+  });
+  if (lines.length > 0) {
+    process.stdout.write(`${lines.join("\n")}\n`);
+  }
+}
+
+function tabTitle(tab: TabSummary): string {
+  const title = cleanText(tab.title).trim();
+  return title.length > 0 ? title : "(untitled)";
+}
 
 function cleanText(value: string): string {
   return value.replace(/[\u0000-\u001f\u007f-\u009f]/g, " ");
 }
 
-function displayUrl(value: string): string {
+function displayHost(url: string): string {
   try {
-    const url = new URL(value);
-    return url.hostname || url.protocol;
+    const parsed = new URL(url);
+    return parsed.hostname || parsed.protocol;
   } catch {
-    return value;
+    return cleanText(url);
   }
 }
 
-function render(): void {
-  const lines = [
-    "Nostos tab switcher",
-    "Up/k: previous  Down/j: next  Right/Space: switch  q: quit",
-    ""
-  ];
-
-  if (!snapshot) {
-    lines.push(status);
-  } else if (snapshot.tabs.length === 0) {
-    lines.push("Chrome reported no open tabs.");
-  } else {
-    lines.push(`${snapshot.tabs.length} tabs - ${status}`, "");
-    snapshot.tabs.forEach((tab, index) => {
-      const selection = index === selectedIndex ? ">" : " ";
-      const active = tab.id === snapshot?.activeTabId ? "*" : " ";
-      lines.push(
-        `${selection}${active} ${cleanText(tab.title)} (${cleanText(
-          displayUrl(tab.url)
-        )})`
-      );
-    });
+async function runList(json: boolean): Promise<void> {
+  const bridge = new Bridge();
+  try {
+    await bridge.connect();
+    const snapshot = await bridge.waitForSnapshot();
+    if (json) {
+      process.stdout.write(`${JSON.stringify(snapshot, null, 2)}\n`);
+    } else {
+      printTabs(snapshot);
+    }
+  } finally {
+    await bridge.close();
   }
-
-  process.stdout.write(`\u001b[2J\u001b[H${lines.join("\n")}\n`);
 }
 
-function acceptSnapshot(client: Socket, nextSnapshot: TabsSnapshot): void {
-  clientSnapshots.delete(client);
-  clientSnapshots.set(client, nextSnapshot);
-  if (sourceClient && sourceClient !== client) {
-    return;
-  }
-
-  const activeTabChanged =
-    snapshot?.activeTabId !== nextSnapshot.activeTabId;
-  const selectedTabId = snapshot?.tabs[selectedIndex]?.id;
-
-  sourceClient = client;
-  snapshot = nextSnapshot;
-  if (
-    activeTabChanged ||
-    selectedTabId === undefined ||
-    !nextSnapshot.tabs.some((tab) => tab.id === selectedTabId)
-  ) {
-    selectedIndex = initialSelection(nextSnapshot);
-  } else {
-    selectedIndex = nextSnapshot.tabs.findIndex(
-      (tab) => tab.id === selectedTabId
+async function runSwitch(selector: string, forceId: boolean): Promise<void> {
+  const bridge = new Bridge();
+  try {
+    await bridge.connect();
+    const snapshot = await bridge.waitForSnapshot();
+    const tab = resolveTab(snapshot, selector, forceId);
+    await bridge.activate(tab);
+    process.stdout.write(
+      `Switched to ${tabTitle(tab)} (${displayHost(tab.url)})\n`
     );
+  } finally {
+    await bridge.close();
   }
-  status = "Connected to Chrome";
-  render();
-}
-
-function acceptClient(client: Socket): void {
-  clients.add(client);
-  const decoder = new JsonLineDecoder();
-
-  client.on("data", (chunk) => {
-    try {
-      for (const message of decoder.push(chunk)) {
-        if (isTabsSnapshot(message)) {
-          acceptSnapshot(client, message);
-        } else if (
-          isActivationResult(message) &&
-          sourceClient === client
-        ) {
-          status = message.ok
-            ? `Switched to tab ${message.tabId}`
-            : `Switch failed: ${message.error ?? "unknown error"}`;
-          render();
-        }
-      }
-    } catch (error) {
-      status = `Bridge sent invalid data: ${
-        error instanceof Error ? error.message : String(error)
-      }`;
-      render();
-      client.destroy();
-    }
-  });
-  client.on("close", () => {
-    clients.delete(client);
-    clientSnapshots.delete(client);
-    if (sourceClient === client) {
-      sourceClient = null;
-      const replacement = [...clientSnapshots.entries()].at(-1);
-      if (replacement) {
-        acceptSnapshot(...replacement);
-      } else {
-        snapshot = null;
-        selectedIndex = -1;
-        status = "Chrome disconnected; waiting to reconnect...";
-        render();
-      }
-    }
-  });
-  client.on("error", (error) => {
-    status = `Bridge connection failed: ${error.message}`;
-    render();
-  });
-}
-
-function activateSelection(): void {
-  const tab = snapshot?.tabs[selectedIndex];
-  if (!tab || !sourceClient?.writable) {
-    status = "Chrome is not connected.";
-    render();
-    return;
-  }
-
-  sourceClient.write(encodeJsonLine({ type: "activate-tab", tabId: tab.id }));
-  status = `Switching to ${cleanText(tab.title)}...`;
-  render();
 }
 
 async function socketIsActive(): Promise<boolean> {
@@ -178,13 +418,9 @@ async function socketIsActive(): Promise<boolean> {
   });
 }
 
-async function prepareSocket(): Promise<void> {
-  if (await socketIsActive()) {
-    throw new Error("Another Nostos CLI is already running.");
-  }
-
+async function unlinkIfExists(path: string): Promise<void> {
   try {
-    await unlink(socketPath);
+    await unlink(path);
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
       throw error;
@@ -192,77 +428,33 @@ async function prepareSocket(): Promise<void> {
   }
 }
 
-async function shutdown(exitCode = 0): Promise<void> {
-  if (shuttingDown) {
-    return;
+function positiveNumber(value: string | undefined): number | null {
+  if (!value) {
+    return null;
   }
-  shuttingDown = true;
+  const parsed = Number(value);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
+}
 
-  if (process.stdin.isTTY) {
-    process.stdin.setRawMode(false);
-  }
-  for (const client of clients) {
-    client.destroy();
-  }
-  await new Promise<void>((resolve) => server.close(() => resolve()));
-  try {
-    await unlink(socketPath);
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
-      console.error(error);
-      exitCode = 1;
-    }
-  }
-
-  process.stdout.write("\u001b[2J\u001b[H");
-  process.exit(exitCode);
+function delay(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
 async function main(): Promise<void> {
-  if (!process.stdin.isTTY || !process.stdout.isTTY) {
-    throw new Error("The Nostos CLI must run in an interactive terminal.");
+  const command = parseArgs(process.argv.slice(2));
+  if (command.name === "help") {
+    process.stdout.write(HELP);
+    return;
   }
-
-  await prepareSocket();
-  server = createServer(acceptClient);
-  await new Promise<void>((resolve, reject) => {
-    server.once("error", reject);
-    server.listen(socketPath, resolve);
-  });
-
-  emitKeypressEvents(process.stdin);
-  process.stdin.setRawMode(true);
-  process.stdin.resume();
-  process.stdin.on("keypress", (text, key) => {
-    const action = actionForKey(key?.name, text, key?.ctrl ?? false);
-    if (action === "quit") {
-      void shutdown();
-    } else if (action === "previous" && snapshot) {
-      selectedIndex = movedSelection(
-        selectedIndex,
-        -1,
-        snapshot.tabs.length
-      );
-      render();
-    } else if (action === "next" && snapshot) {
-      selectedIndex = movedSelection(
-        selectedIndex,
-        1,
-        snapshot.tabs.length
-      );
-      render();
-    } else if (action === "activate") {
-      activateSelection();
-    }
-  });
-
-  process.on("SIGTERM", () => {
-    void shutdown();
-  });
-  render();
+  if (command.name === "list") {
+    return runList(command.json);
+  }
+  return runSwitch(command.selector, command.forceId);
 }
 
-main().catch((error) => {
-  console.error(error instanceof Error ? error.message : error);
-  process.exit(1);
+main().catch((error: unknown) => {
+  process.stderr.write(
+    `nostos: ${error instanceof Error ? error.message : String(error)}\n`
+  );
+  process.exitCode = 1;
 });
