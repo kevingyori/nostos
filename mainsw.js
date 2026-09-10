@@ -14,6 +14,8 @@ let nativePort = null;
 let snapshotTimer = null;
 let snapshotInFlight = false;
 let snapshotRequested = false;
+let hasSentSnapshot = false;
+let snapshotTabIds = new Set();
 let reconnectTimer = null;
 let reconnectDelayMs = 1_000;
 const previewCache = new Map();
@@ -44,6 +46,10 @@ function orderedTabs(tabs, activeTabId) {
 
       return left.id - right.id;
     });
+}
+
+function affectsSnapshotWindow(tabId) {
+  return !hasSentSnapshot || snapshotTabIds.has(tabId);
 }
 
 function serializeTab(tab, preview) {
@@ -106,6 +112,8 @@ async function sendSnapshot() {
         )
       )
     });
+    snapshotTabIds = new Set(snapshotTabs.map((tab) => tab.id));
+    hasSentSnapshot = true;
     for (const tab of previewTabs) {
       queueTabFavicon(tab);
     }
@@ -458,7 +466,9 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
     previewCache.delete(tabId);
     faviconCache.delete(tabId);
   }
-  scheduleSnapshot();
+  if (affectsSnapshotWindow(tabId)) {
+    scheduleSnapshot();
+  }
   if (tab.active && changeInfo.status === "complete") {
     scheduleTabCapture(tabId, tab.windowId);
   }

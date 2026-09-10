@@ -201,9 +201,12 @@ test("service worker sends every tab in MRU order and activates requests", async
   await new Promise((resolve) => setTimeout(resolve, 0));
   assert.deepEqual(updatedWindows, [[1, { focused: true }]]);
   assert.deepEqual(updatedTabs, [[30, { active: true }]]);
-  assert.deepEqual(sent.at(-1), {
-    type: "activation-result",
-    tabId: 30,
-    ok: true
-  });
+  assert.deepEqual(
+    sent.filter((message) => message.type === "activation-result").at(-1),
+    {
+      type: "activation-result",
+      tabId: 30,
+      ok: true
+    }
+  );
 });

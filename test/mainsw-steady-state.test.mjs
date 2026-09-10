@@ -1,0 +1,165 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+
+function event() {
+  const listeners = [];
+  return {
+    addListener(listener) {
+      listeners.push(listener);
+    },
+    emit(...args) {
+      for (const listener of listeners) {
+        listener(...args);
+      }
+    }
+  };
+}
+
+async function waitFor(predicate, timeoutMs = 1_000) {
+  const deadline = Date.now() + timeoutMs;
+  while (!predicate()) {
+    if (Date.now() > deadline) {
+      throw new Error("Timed out waiting for the service worker.");
+    }
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+}
+
+function createHarness({ tabs, fetchImpl }) {
+  const sent = [];
+  const portMessage = event();
+  const portDisconnect = event();
+  const onUpdated = event();
+  const onActivated = event();
+  const onFocusChanged = event();
+  const stats = {
+    queries: 0,
+    faviconRequests: 0,
+    captures: 0
+  };
+
+  globalThis.chrome = {
+    runtime: {
+      getURL(path) {
+        return `chrome-extension://test${path}`;
+      },
+      connectNative() {
+        return {
+          postMessage(message) {
+            sent.push(message);
+          },
+          onMessage: portMessage,
+          onDisconnect: portDisconnect
+        };
+      },
+      onInstalled: event(),
+      onStartup: event(),
+      lastError: undefined
+    },
+    tabs: {
+      query(query) {
+        stats.queries += 1;
+        return Promise.resolve(
+          query.active && query.lastFocusedWindow
+            ? [tabs.find((tab) => tab.active)]
+            : tabs
+        );
+      },
+      get(tabId) {
+        return Promise.resolve(tabs.find((tab) => tab.id === tabId));
+      },
+      update() {
+        return Promise.resolve();
+      },
+      captureVisibleTab() {
+        stats.captures += 1;
+        return new Promise(() => {});
+      },
+      onActivated,
+      onAttached: event(),
+      onCreated: event(),
+      onDetached: event(),
+      onMoved: event(),
+      onRemoved: event(),
+      onReplaced: event(),
+      onUpdated
+    },
+    windows: {
+      update() {
+        return Promise.resolve();
+      },
+      onCreated: event(),
+      onFocusChanged,
+      onRemoved: event()
+    }
+  };
+
+  globalThis.fetch = async () => {
+    stats.faviconRequests += 1;
+    return fetchImpl();
+  };
+
+  return { sent, portMessage, onUpdated, onActivated, onFocusChanged, stats };
+}
+
+function snapshots(sent) {
+  return sent.filter((message) => message.type === "tabs-snapshot");
+}
+
+function exampleTabs(count) {
+  return Array.from({ length: count }, (_, index) => ({
+    id: index + 1,
+    windowId: 1,
+    index,
+    active: index === 0,
+    pinned: false,
+    title: `Tab ${index + 1}`,
+    url: `https://tab${index + 1}.example`,
+    lastAccessed: 10_000 - index * 10
+  }));
+}
+
+test("background changes outside the snapshot window skip the snapshot", async () => {
+  const tabs = exampleTabs(60);
+  const harness = createHarness({
+    tabs,
+    fetchImpl: () =>
+      new Response(new Uint8Array([137, 80, 78, 71]), {
+        headers: { "content-type": "image/png" }
+      })
+  });
+
+  await import(`../mainsw.js?steady-state=${Date.now()}`);
+  harness.portMessage.emit({ type: "host-ready" });
+  await waitFor(() => snapshots(harness.sent).length > 0);
+
+  // Tab 51 is the first tab outside the 50-tab snapshot window.
+  const initialSnapshots = snapshots(harness.sent).length;
+  const initialQueries = harness.stats.queries;
+  harness.onUpdated.emit(51, { title: "Tab 51 (1)" }, tabs[50]);
+  harness.onUpdated.emit(55, { title: "Tab 55 (2)" }, tabs[54]);
+  harness.onUpdated.emit(60, { title: "Tab 60 (3)" }, tabs[59]);
+  await new Promise((resolve) => setTimeout(resolve, 150));
+
+  assert.equal(
+    snapshots(harness.sent).length,
+    initialSnapshots,
+    "Title churn outside the snapshot window must not resend a snapshot."
+  );
+  assert.equal(
+    harness.stats.queries,
+    initialQueries,
+    "Title churn outside the snapshot window must not query every tab."
+  );
+
+  // Tab 2 is inside the window, so its update must still be delivered.
+  tabs[1].title = "Tab 2 (1)";
+  harness.onUpdated.emit(2, { title: "Tab 2 (1)" }, tabs[1]);
+  await waitFor(() => snapshots(harness.sent).length > initialSnapshots);
+  const latest = snapshots(harness.sent).at(-1);
+  assert.equal(
+    latest.tabs[1].title,
+    "Tab 2 (1)",
+    "Updates inside the snapshot window must be delivered."
+  );
+});
