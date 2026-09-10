@@ -163,3 +163,43 @@ test("background changes outside the snapshot window skip the snapshot", async (
     "Updates inside the snapshot window must be delivered."
   );
 });
+
+test("failed favicons are not retried on every snapshot", async () => {
+  const tabs = exampleTabs(25);
+  const harness = createHarness({
+    tabs,
+    fetchImpl: () => new Response("", { status: 404 })
+  });
+  const warnings = [];
+  const originalWarn = console.warn;
+  console.warn = (message) => warnings.push(String(message));
+
+  try {
+    await import(`../mainsw.js?favicon-cooldown=${Date.now()}`);
+    harness.portMessage.emit({ type: "host-ready" });
+    await waitFor(() => harness.stats.faviconRequests >= 20);
+    await new Promise((resolve) => setTimeout(resolve, 100));
+
+    const initialSnapshots = snapshots(harness.sent).length;
+    harness.onFocusChanged.emit(1);
+    await waitFor(() => snapshots(harness.sent).length > initialSnapshots);
+    harness.onFocusChanged.emit(1);
+    await waitFor(
+      () => snapshots(harness.sent).length > initialSnapshots + 1
+    );
+    await new Promise((resolve) => setTimeout(resolve, 150));
+
+    assert.equal(
+      harness.stats.faviconRequests,
+      20,
+      "Cooling-down favicons must not be retried on every snapshot."
+    );
+    assert.equal(
+      warnings.length,
+      20,
+      "Each failing favicon must warn once per cooldown."
+    );
+  } finally {
+    console.warn = originalWarn;
+  }
+});
