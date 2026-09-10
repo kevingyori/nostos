@@ -133,11 +133,11 @@ test("background changes outside the snapshot window skip the snapshot", async (
   harness.portMessage.emit({ type: "host-ready" });
   await waitFor(() => snapshots(harness.sent).length > 0);
 
-  // Tab 51 is the first tab outside the 50-tab snapshot window.
+  // Tab 21 is the first tab outside the 20-tab snapshot window.
   const initialSnapshots = snapshots(harness.sent).length;
   const initialQueries = harness.stats.queries;
-  harness.onUpdated.emit(51, { title: "Tab 51 (1)" }, tabs[50]);
-  harness.onUpdated.emit(55, { title: "Tab 55 (2)" }, tabs[54]);
+  harness.onUpdated.emit(21, { title: "Tab 21 (1)" }, tabs[20]);
+  harness.onUpdated.emit(25, { title: "Tab 25 (2)" }, tabs[24]);
   harness.onUpdated.emit(60, { title: "Tab 60 (3)" }, tabs[59]);
   await new Promise((resolve) => setTimeout(resolve, 150));
 

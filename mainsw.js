@@ -4,7 +4,9 @@ const CAPTURE_DELAY_MS = 750;
 const CAPTURE_MIN_INTERVAL_MS = 550;
 const PREVIEW_MAX_AGE_MS = 30_000;
 const PREVIEW_TAB_LIMIT = 20;
-const MAX_SNAPSHOT_TABS = 50;
+// The menu-bar app can be configured to show at most 20 tabs, so sending
+// more than that is invisible work.
+const MAX_SNAPSHOT_TABS = 20;
 const PREVIEW_QUALITY = 45;
 const FAVICON_SIZE = 32;
 const MAX_FAVICON_BYTES = 128 * 1024;
