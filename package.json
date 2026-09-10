@@ -4,20 +4,20 @@
   "private": true,
   "type": "module",
   "engines": {
-    "node": ">=20"
+    "bun": ">=1.4"
   },
   "scripts": {
-    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json",
     "build:cli": "cargo build --manifest-path cli/Cargo.toml --release --quiet",
     "build:swift": "sh macos/build-app.sh",
-    "cli": "npm run build:cli --silent && cli/target/release/nostos",
-    "install-host": "npm run build --silent && node dist/src/install-native-host.js",
+    "cli": "bun run --silent build:cli && cli/target/release/nostos",
+    "install-host": "bun src/install-native-host.ts",
     "install:app": "sh macos/install-app.sh",
     "swift": "sh macos/run-app.sh",
     "test:cli": "cargo test --manifest-path cli/Cargo.toml --quiet",
+    "test:js": "tsc -p tsconfig.json && bun test --isolate test/protocol.test.ts test/native-host.test.ts test/mainsw.test.mjs test/mainsw-steady-state.test.mjs",
     "test:swift": "sh macos/test.sh",
-    "test:node": "npm run build --silent && node --test dist/test/*.test.js test/*.test.mjs",
-    "test": "npm run test:node && npm run test:cli && npm run test:swift"
+    "test": "bun run test:js && bun run test:cli && bun run test:swift"
   },
   "devDependencies": {
     "@types/node": "^24.0.0",

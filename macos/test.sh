@@ -22,6 +22,6 @@ swift build \
 BIN_PATH=$(swift build \
     --package-path "$SCRIPT_DIR" \
     --show-bin-path)
-node \
+bun \
     "$SCRIPT_DIR/Tests/native-host.test.mjs" \
     "$BIN_PATH/NostosNativeHost"

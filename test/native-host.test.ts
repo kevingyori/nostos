@@ -29,7 +29,7 @@ test("native host broadcasts snapshots and relays activation requests", async (c
 
   const host = spawn(
     process.execPath,
-    [resolve("dist", "src", "native-host.js")],
+    [resolve("src", "native-host.ts")],
     {
       env: {
         ...process.env,
@@ -163,7 +163,7 @@ test("native host exits after malformed Chrome input", async () => {
   const directory = await mkdtemp(join(tmpdir(), "nostos-test-"));
   const host = spawn(
     process.execPath,
-    [resolve("dist", "src", "native-host.js")],
+    [resolve("src", "native-host.ts")],
     {
       env: {
         ...process.env,

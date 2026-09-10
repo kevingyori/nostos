@@ -140,38 +140,37 @@ recent tab never pays the capture cost.
 
 ## Development
 
-Requirements beyond macOS and Chrome: Node.js 20 or newer, Swift 5.10 or
-newer from the Xcode Command Line Tools, and a Rust toolchain (`cargo`) for the
-CLI.
+Requirements beyond macOS and Chrome: Bun 1.4 or newer, Swift 5.10 or newer
+from the Xcode Command Line Tools, and a Rust toolchain (`cargo`) for the CLI.
 
 ```sh
-npm install           # Node tooling for the native host and tests
-npm run build:cli     # writes cli/target/release/nostos
-npm run build:swift   # writes dist/Nostos.app
-npm run install:app   # builds and copies Nostos.app to /Applications
-npm run swift         # launches dist/Nostos.app, building it first if missing
-npm test              # Node, Rust, and Swift test suites
+bun install           # tooling for the native host and tests
+bun run build:cli     # writes cli/target/release/nostos
+bun run build:swift   # writes dist/Nostos.app
+bun run install:app   # builds and copies Nostos.app to /Applications
+bun run swift         # launches dist/Nostos.app, building it first if missing
+bun run test          # JavaScript, Rust, and Swift test suites
 ```
 
-`npm run swift` launches the existing bundle instead of rebuilding, so macOS
+`bun run swift` launches the existing bundle instead of rebuilding, so macOS
 keeps its Accessibility grant. Local builds are ad-hoc signed, so after each
-`npm run build:swift` you have to remove and re-add **Nostos** under
+`bun run build:swift` you have to remove and re-add **Nostos** under
 **System Settings > Privacy & Security > Accessibility**. Set
 `NOSTOS_CODESIGN_IDENTITY` while building if you have a signing identity and
 want a stable one.
 
 To run the extension straight from this repository, load the repository folder
-with **Load unpacked**, then register the Node development host:
+with **Load unpacked**, then register the development host:
 
 ```sh
-npm run install-host
+bun run install-host
 ```
 
 The installer finds the extension ID for this repository in Chrome's profiles.
 If Chrome has not recorded it yet, pass the ID shown on `chrome://extensions`:
 
 ```sh
-npm run install-host -- <extension-id>
+bun run install-host -- <extension-id>
 ```
 
 Reload the extension once after registering a development host.
@@ -181,11 +180,11 @@ Reload the extension once after registering a development host.
 Nostos ships a `nostos` command line client, the Rust crate under `cli/`. It
 talks to the running Nostos app, which serves snapshots from memory and relays
 tab actions through its native host. In development, run the app
-(`npm run swift`) with the Node development host installed, then:
+(`bun run swift`) with the development host installed, then:
 
 ```sh
-npm run cli -- list
-npm run cli -- switch 2
+bun run cli -- list
+bun run cli -- switch 2
 ```
 
 `list` prints open tabs most recently used first, one per line, with `*` on the
@@ -208,7 +207,7 @@ Three processes run independently:
    activates tabs.
 2. A native messaging host bridges Chrome to the menu-bar app over
    `~/.nostos-switcher-swift.sock`. The shipped app uses a bundled Swift host;
-   the repository also has a Node one for development.
+   the repository also has a TypeScript one for development.
 3. The menu-bar app serves snapshots from memory. The CLI connects to the app,
    receives the latest snapshot, and sends tab actions back through it.
 

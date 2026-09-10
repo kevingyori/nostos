@@ -77,7 +77,7 @@ async function main(): Promise<void> {
       : await configuredExtensionIds();
   if (extensionIds.length === 0) {
     throw new Error(
-      "Could not find this unpacked extension in Chrome. Load it first, or run: npm run install-host -- <extension-id>"
+      "Could not find this unpacked extension in Chrome. Load it first, or run: bun run install-host -- <extension-id>"
     );
   }
 
@@ -96,7 +96,11 @@ async function main(): Promise<void> {
     manifestDirectory,
     `${NATIVE_HOST_NAME}.json`
   );
-  const nativeHostScript = join(repositoryRoot, "dist", "src", "native-host.js");
+  const nativeHostScript = join(
+    repositoryRoot,
+    "src",
+    "native-host.ts"
+  );
 
   await mkdir(appDirectory, { recursive: true });
   await mkdir(manifestDirectory, { recursive: true });
