@@ -4,9 +4,6 @@ const CAPTURE_DELAY_MS = 750;
 const CAPTURE_MIN_INTERVAL_MS = 550;
 const PREVIEW_MAX_AGE_MS = 30_000;
 const PREVIEW_TAB_LIMIT = 20;
-// The menu-bar app can be configured to show at most 20 tabs, so sending
-// more than that is invisible work.
-const MAX_SNAPSHOT_TABS = 20;
 const PREVIEW_QUALITY = 45;
 const FAVICON_SIZE = 32;
 const MAX_FAVICON_BYTES = 128 * 1024;
@@ -98,7 +95,7 @@ async function sendSnapshot() {
     }
     const activeTabId = activeTabs[0]?.id ?? null;
     const ordered = orderedTabs(tabs, activeTabId);
-    const snapshotTabs = ordered.slice(0, MAX_SNAPSHOT_TABS);
+    const snapshotTabs = ordered;
     const previewTabs = snapshotTabs.slice(0, PREVIEW_TAB_LIMIT);
     const previewTabIds = new Set(previewTabs.map((tab) => tab.id));
     for (const tabId of previewCache.keys()) {
