@@ -119,9 +119,21 @@ Success:
   "ok": true,
   "version": 1,
   "hubVersion": "4.6.0",
-  "limits": { "maxLineBytes": 8388608, "maxInFlightCommands": 64 }
+  "limits": { "maxLineBytes": 8388608, "maxInFlightCommands": 64 },
+  "source": {
+    "sourceId": "9f21...",
+    "profileId": "5c3d...",
+    "extensionVersion": "4.6.0",
+    "revision": 42,
+    "commands": ["activate-tab", "close-tabs", "move-tabs", "..."]
+  }
 }
 ```
+
+The app includes `source` in a consumer's `hello-result` when a producer is
+connected, so `nostos status` can report the connection's identity, versions,
+and supported commands without a round trip to Chrome. The field is optional;
+an older app omits it.
 
 Failure (flushed before close):
 

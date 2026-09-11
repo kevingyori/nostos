@@ -54,6 +54,8 @@ final class TabBridge {
         var isProducer = false
         var receive = Set<String>()
         var sourceId: String?
+        var profileId: String?
+        var extensionVersion: String?
         var commands = Set<String>()
         var revision = 0
         var pendingCommandCount = 0
@@ -366,6 +368,8 @@ final class TabBridge {
             }
             client.isProducer = true
             client.sourceId = source.sourceId
+            client.profileId = source.profileId
+            client.extensionVersion = source.extensionVersion
             client.commands = Set(hello.commands ?? [])
             lastRevisions[source.sourceId] = 0
         } else {
@@ -373,13 +377,33 @@ final class TabBridge {
             client.receive = Set(hello.receive ?? ["tabs-snapshot"])
         }
         send(
-            HelloResultMessage.success(version),
+            HelloResultMessage.success(
+                version,
+                source: client.isConsumer ? sourceStatus() : nil
+            ),
             to: descriptor,
             urgent: true
         )
         if client.isConsumer {
             replayState(to: descriptor)
         }
+    }
+
+    /// The current producer's identity for `status` consumers. Returns nil
+    /// when Chrome is not connected.
+    private func sourceStatus() -> SourceStatus? {
+        guard let descriptor = sourceClientDescriptor,
+              let source = clients[descriptor],
+              let sourceId = source.sourceId else {
+            return nil
+        }
+        return SourceStatus(
+            sourceId: sourceId,
+            profileId: source.profileId,
+            extensionVersion: source.extensionVersion,
+            revision: source.revision,
+            commands: source.commands.sorted()
+        )
     }
 
     private func handleSnapshot(_ descriptor: Int32, _ snapshot: TabsSnapshot) {

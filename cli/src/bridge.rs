@@ -34,6 +34,7 @@ pub struct CommandOutcome {
 pub struct Bridge {
     connection: HostConnection,
     snapshot: Option<ConnectedSnapshot>,
+    hello: Option<HelloResult>,
 }
 
 impl Bridge {
@@ -68,6 +69,7 @@ impl Bridge {
         let mut bridge = Bridge {
             connection: spawn_reader(stream),
             snapshot: None,
+            hello: None,
         };
         bridge.connection.send(&serde_json::json!({
             "type": "hello",
@@ -98,6 +100,7 @@ impl Bridge {
                 Ok(Incoming::Message(value)) => {
                     if let Some(result) = parse_hello_result(&value) {
                         if result.ok {
+                            self.hello = Some(result);
                             return Ok(());
                         }
                         return Err(hello_failed(&result));
@@ -111,6 +114,12 @@ impl Bridge {
                 Err(RecvTimeoutError::Disconnected) => return Err(app_disconnected()),
             }
         }
+    }
+
+    /// The negotiated hello-result, including the connected source's identity
+    /// when one is attached.
+    pub fn hello(&self) -> Option<&HelloResult> {
+        self.hello.as_ref()
     }
 
     pub fn wait_for_snapshot(&mut self, timeout: Duration) -> Result<&ConnectedSnapshot> {

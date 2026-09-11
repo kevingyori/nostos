@@ -34,6 +34,8 @@ Usage:
   nostos mute <selector>...
   nostos unmute <selector>...
   nostos groups [--json]
+  nostos status [--json]
+  nostos --version
 
 Commands:
   list                 List open tabs grouped by window in sidebar order
@@ -47,6 +49,8 @@ Commands:
   pin / unpin          Pin or unpin tabs
   mute / unmute        Mute or unmute tabs
   groups               List open tab groups
+  status               Show app, Chrome, and extension connection state
+  version, --version   Show the CLI and protocol versions
 
 Selectors:
   2                    Tab numbered 2 in "nostos list" output
@@ -133,6 +137,10 @@ enum TabChange {
 
 enum Command {
     Help,
+    Version,
+    Status {
+        json: bool,
+    },
     List {
         json: bool,
         mru: bool,
@@ -245,6 +253,8 @@ fn write_stderr(output: &str) -> Result<()> {
 fn run(args: &[String]) -> Result<()> {
     match parse_args(args)? {
         Command::Help => write_stdout(HELP),
+        Command::Version => run_version(),
+        Command::Status { json } => run_status(json),
         Command::List { json, mru } => run_list(json, mru),
         Command::Switch {
             selector,
@@ -314,9 +324,14 @@ fn parse_args(args: &[String]) -> Result<Command> {
         return Ok(Command::Help);
     }
 
+    if first == "version" || first == "--version" || first == "-V" {
+        return Ok(Command::Version);
+    }
+
     let rest = &args[1..];
     let parsed = match first.as_str() {
         "list" => parse_list(rest),
+        "status" => parse_status(rest),
         "switch" => parse_switch(rest),
         "close" => parse_tab_command("close", rest, |selectors, force_id, json| {
             Command::Close {
@@ -391,6 +406,21 @@ fn parse_list(args: &[String]) -> Result<Command> {
         }
     }
     Ok(Command::List { json, mru })
+}
+
+fn parse_status(args: &[String]) -> Result<Command> {
+    let mut json = false;
+    for arg in args {
+        match arg.as_str() {
+            "--json" => json = true,
+            _ => {
+                return Err(CliError::new(format!(
+                    "Unknown option for \"status\": {arg}"
+                )));
+            }
+        }
+    }
+    Ok(Command::Status { json })
 }
 
 fn parse_switch(args: &[String]) -> Result<Command> {
@@ -655,6 +685,96 @@ fn validate_color(color: &str) -> Result<()> {
         "Unknown group color \"{color}\". Valid colors: {}.",
         GROUP_COLORS.join(", ")
     )))
+}
+
+fn run_version() -> Result<()> {
+    write_stdout(&format!(
+        "nostos {} (protocol {})\n",
+        env!("CARGO_PKG_VERSION"),
+        protocol::PROTOCOL_VERSION
+    ))
+}
+
+/// Reports what the app knows about itself and its producer without touching
+/// Chrome. This is the first command to run when a script hits a version skew
+/// or a missing connection.
+fn run_status(json: bool) -> Result<()> {
+    let timeout = command_timeout();
+    let bridge = Bridge::connect(&socket_path()?, timeout)?;
+    let hub_version = bridge
+        .hello()
+        .and_then(|hello| hello.hub_version.clone());
+    let source = bridge.hello().and_then(|hello| hello.source.as_ref());
+
+    if json {
+        let mut chrome = serde_json::Map::new();
+        chrome.insert("connected".to_string(), json!(source.is_some()));
+        if let Some(source) = source {
+            if let Some(source_id) = &source.source_id {
+                chrome.insert("sourceId".to_string(), json!(source_id));
+            }
+            if let Some(profile_id) = &source.profile_id {
+                chrome.insert("profileId".to_string(), json!(profile_id));
+            }
+            if let Some(extension_version) = &source.extension_version {
+                chrome.insert("extensionVersion".to_string(), json!(extension_version));
+            }
+            if let Some(revision) = source.revision {
+                chrome.insert("revision".to_string(), json!(revision));
+            }
+            if let Some(commands) = &source.commands {
+                chrome.insert("commands".to_string(), json!(commands));
+            }
+        }
+        let document = json!({
+            "cli": env!("CARGO_PKG_VERSION"),
+            "protocol": protocol::PROTOCOL_VERSION,
+            "app": {
+                "running": true,
+                "hubVersion": hub_version,
+            },
+            "chrome": Value::Object(chrome),
+        });
+        let output = serde_json::to_string_pretty(&document)
+            .map_err(|error| CliError::new(format!("Could not encode status: {error}")))?;
+        write_stdout(&format!("{output}\n"))?;
+        return Ok(());
+    }
+
+    let mut output = format!(
+        "nostos {} (protocol {})\n",
+        env!("CARGO_PKG_VERSION"),
+        protocol::PROTOCOL_VERSION
+    );
+    output.push_str(&format!(
+        "Nostos app: running{}\n",
+        hub_version
+            .as_deref()
+            .map(|version| format!(" (hub {version})"))
+            .unwrap_or_default()
+    ));
+    match source {
+        Some(source) => {
+            output.push_str("Chrome: connected\n");
+            if let Some(source_id) = &source.source_id {
+                output.push_str(&format!("  source: {source_id}\n"));
+            }
+            if let Some(profile_id) = &source.profile_id {
+                output.push_str(&format!("  profile: {profile_id}\n"));
+            }
+            if let Some(extension_version) = &source.extension_version {
+                output.push_str(&format!("  extension: {extension_version}\n"));
+            }
+            if let Some(revision) = source.revision {
+                output.push_str(&format!("  revision: {revision}\n"));
+            }
+            if let Some(commands) = &source.commands {
+                output.push_str(&format!("  commands: {}\n", commands.join(" ")));
+            }
+        }
+        None => output.push_str("Chrome: not connected\n"),
+    }
+    write_stdout(&output)
 }
 
 fn run_list(json: bool, mru: bool) -> Result<()> {

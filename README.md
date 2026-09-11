@@ -264,6 +264,12 @@ Machine-readable output:
 - `nostos close --json` and every other tab command print the full
   `command-result`: `requestId`, `command`, `sourceId`, `ok`, and `result`
   and/or `error`. `result.tabs` carries per-tab outcomes in request order.
+- `nostos status [--json]` reports the CLI and protocol versions and the app
+  and Chrome connection state: hub version, and when connected the
+  `sourceId`, `profileId`, extension version, revision, and supported
+  commands. `nostos --version` prints just the CLI and protocol versions.
+  Run `status` first when a command fails with `invalid-message`,
+  `source-disconnected`, or `app-not-running`.
 
 Exit codes: `0` when everything requested succeeded, `1` for any failure,
 including a partial one. In text mode a partial failure prints the successful

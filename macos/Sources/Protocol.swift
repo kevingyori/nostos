@@ -83,15 +83,27 @@ struct HelloMessage: Codable, Equatable {
     }
 }
 
+struct SourceStatus: Codable, Equatable {
+    var sourceId: String
+    var profileId: String?
+    var extensionVersion: String?
+    var revision: Int?
+    var commands: [String]?
+}
+
 struct HelloResultMessage: Codable, Equatable {
     var type: String
     var ok: Bool
     var version: Int?
     var hubVersion: String?
     var limits: ProtocolLimits?
+    var source: SourceStatus?
     var error: ProtocolFailure?
 
-    static func success(_ version: Int) -> HelloResultMessage {
+    static func success(
+        _ version: Int,
+        source: SourceStatus? = nil
+    ) -> HelloResultMessage {
         HelloResultMessage(
             type: "hello-result",
             ok: true,
@@ -100,7 +112,8 @@ struct HelloResultMessage: Codable, Equatable {
             limits: ProtocolLimits(
                 maxLineBytes: ProtocolVersion.maxLineBytes,
                 maxInFlightCommands: ProtocolVersion.maxInFlightCommands
-            )
+            ),
+            source: source
         )
     }
 

@@ -61,7 +61,22 @@ pub struct Snapshot {
 pub struct HelloResult {
     pub ok: bool,
     pub version: Option<u32>,
+    pub hub_version: Option<String>,
+    pub source: Option<SourceStatus>,
     pub error: Option<ProtocolError>,
+}
+
+/// The connected producer's identity, as reported with `hello-result`.
+/// Phase 1 additions are optional; an older app omits them.
+#[allow(dead_code)]
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SourceStatus {
+    pub source_id: Option<String>,
+    pub profile_id: Option<String>,
+    pub extension_version: Option<String>,
+    pub revision: Option<i64>,
+    pub commands: Option<Vec<String>>,
 }
 
 #[allow(dead_code)]

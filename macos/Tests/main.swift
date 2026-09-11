@@ -716,6 +716,12 @@ private func testBridgeServesV1ToolClients() throws {
         toolResult.ok && toolResult.version == 1,
         "Bridge must negotiate version 1 with consumers."
     )
+    try expect(
+        toolResult.source?.sourceId == "source-1"
+            && toolResult.source?.commands?.contains("close-tabs") == true
+            && toolResult.source?.revision == 1,
+        "Bridge must report the connected source on consumer hello-results."
+    )
     guard let replay = try readMessage(TabsSnapshot.self, from: tool) else {
         throw TestFailure(
             description: "Bridge must replay the latest snapshot to consumers."

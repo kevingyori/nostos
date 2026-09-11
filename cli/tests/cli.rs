@@ -70,6 +70,18 @@ impl AppClient {
     /// The version 1 handshake: checks the CLI's `hello` and answers it with a
     /// successful `hello-result`.
     fn expect_hello(&mut self) {
+        self.expect_hello_with(json!({
+            "type": "hello-result",
+            "ok": true,
+            "version": 1,
+            "hubVersion": "4.6.0",
+            "limits": { "maxLineBytes": 8388608, "maxInFlightCommands": 64 }
+        }));
+    }
+
+    /// Reads the CLI's `hello` and answers it with a custom `hello-result`,
+    /// for tests that exercise status reporting.
+    fn expect_hello_with(&mut self, result: Value) {
         let hello = self.next_message();
         assert_eq!(hello["type"], "hello");
         assert_eq!(hello["role"], "cli");
@@ -88,13 +100,7 @@ impl AppClient {
             "unexpected instanceId: {hello}"
         );
         assert_eq!(hello["receive"], json!(["tabs-snapshot"]));
-        self.send(&json!({
-            "type": "hello-result",
-            "ok": true,
-            "version": 1,
-            "hubVersion": "4.6.0",
-            "limits": { "maxLineBytes": 8388608, "maxInFlightCommands": 64 }
-        }));
+        self.send(&result);
     }
 
     /// Reads the CLI's `activate-tab` command and asserts its routing fields.
@@ -1538,5 +1544,124 @@ fn switch_does_not_wait_for_a_refresh() {
     assert!(
         elapsed < Duration::from_millis(1000),
         "Switching must not wait for a refresh; took {elapsed:?}"
+    );
+}
+
+#[test]
+fn status_reports_the_connected_source() {
+    let socket = TempSocket::new();
+    let app = FakeApp::start(&socket.path);
+    let cli = start_cli(&["status"], &socket.path, &[]);
+    let mut client = app.accept();
+    client.expect_hello_with(json!({
+        "type": "hello-result",
+        "ok": true,
+        "version": 1,
+        "hubVersion": "1.5",
+        "limits": { "maxLineBytes": 8388608, "maxInFlightCommands": 64 },
+        "source": {
+            "sourceId": "source-1",
+            "profileId": "profile-1",
+            "extensionVersion": "4.6",
+            "revision": 42,
+            "commands": ["activate-tab", "close-tabs", "create-group"]
+        }
+    }));
+
+    let (code, stdout, stderr) = cli.wait();
+    assert_eq!(code, 0);
+    assert_eq!(stderr, "");
+    assert_eq!(
+        stdout,
+        format!(
+            "nostos {} (protocol 1)\n\
+             Nostos app: running (hub 1.5)\n\
+             Chrome: connected\n\
+             \x20 source: source-1\n\
+             \x20 profile: profile-1\n\
+             \x20 extension: 4.6\n\
+             \x20 revision: 42\n\
+             \x20 commands: activate-tab close-tabs create-group\n",
+            env!("CARGO_PKG_VERSION")
+        )
+    );
+}
+
+#[test]
+fn status_json_reports_the_source() {
+    let socket = TempSocket::new();
+    let app = FakeApp::start(&socket.path);
+    let cli = start_cli(&["status", "--json"], &socket.path, &[]);
+    let mut client = app.accept();
+    client.expect_hello_with(json!({
+        "type": "hello-result",
+        "ok": true,
+        "version": 1,
+        "hubVersion": "1.5",
+        "limits": { "maxLineBytes": 8388608, "maxInFlightCommands": 64 },
+        "source": {
+            "sourceId": "source-1",
+            "profileId": "profile-1",
+            "extensionVersion": "4.6",
+            "revision": 42,
+            "commands": ["activate-tab", "close-tabs", "create-group"]
+        }
+    }));
+
+    let (code, stdout, _) = cli.wait();
+    assert_eq!(code, 0);
+    let parsed: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(parsed["cli"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(parsed["protocol"], 1);
+    assert_eq!(parsed["app"]["running"], true);
+    assert_eq!(parsed["app"]["hubVersion"], "1.5");
+    assert_eq!(parsed["chrome"]["connected"], true);
+    assert_eq!(parsed["chrome"]["sourceId"], "source-1");
+    assert_eq!(parsed["chrome"]["profileId"], "profile-1");
+    assert_eq!(parsed["chrome"]["extensionVersion"], "4.6");
+    assert_eq!(parsed["chrome"]["revision"], 42);
+    assert_eq!(
+        parsed["chrome"]["commands"],
+        json!(["activate-tab", "close-tabs", "create-group"])
+    );
+}
+
+#[test]
+fn status_reports_when_chrome_is_not_connected() {
+    let socket = TempSocket::new();
+    let app = FakeApp::start(&socket.path);
+    let cli = start_cli(&["status"], &socket.path, &[]);
+    let mut client = app.accept();
+    client.expect_hello();
+
+    let (code, stdout, stderr) = cli.wait();
+    assert_eq!(code, 0);
+    assert_eq!(stderr, "");
+    assert_eq!(
+        stdout,
+        format!(
+            "nostos {} (protocol 1)\n\
+             Nostos app: running (hub 4.6.0)\n\
+             Chrome: not connected\n",
+            env!("CARGO_PKG_VERSION")
+        )
+    );
+}
+
+#[test]
+fn version_prints_without_a_connection() {
+    let socket = TempSocket::new();
+    let cli = start_cli(
+        &["--version"],
+        &socket.path,
+        &[("NOSTOS_TIMEOUT_MS", "200")],
+    );
+
+    let (code, stdout, stderr) = cli.wait();
+    assert_eq!(code, 0);
+    assert_eq!(stderr, "");
+    assert_eq!(
+        stdout,
+        format!("nostos {} (protocol 1)\n", env!("CARGO_PKG_VERSION"))
     );
 }
