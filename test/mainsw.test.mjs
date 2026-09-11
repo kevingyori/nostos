@@ -225,6 +225,7 @@ test("service worker sends hello, MRU snapshots with identity, and command resul
     "create-group",
     "add-to-group",
     "move-tabs",
+    "move-group",
     "ungroup-tabs",
     "update-group",
     "update-tabs"

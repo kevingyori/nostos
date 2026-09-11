@@ -1671,3 +1671,42 @@ fn version_prints_without_a_connection() {
         format!("nostos {} (protocol 1)\n", env!("CARGO_PKG_VERSION"))
     );
 }
+
+#[test]
+fn move_group_sends_the_resolved_group_and_index() {
+    let socket = TempSocket::new();
+    let app = FakeApp::start(&socket.path);
+    let cli = start_cli(&["move-group", "Work", "--index", "0"], &socket.path, &[]);
+    let mut client = app.accept();
+    client.expect_hello();
+    client.send(&ordered_snapshot());
+
+    let request = client.expect_command("move-group");
+    assert_eq!(request["groupId"], 4);
+    assert_eq!(request["expectedWindowId"], 1);
+    assert_eq!(request["index"], 0);
+    client.complete_command(
+        &request,
+        json!({ "groupId": 4, "windowId": 1, "index": 0, "changed": true }),
+    );
+
+    let (code, stdout, stderr) = cli.wait();
+    assert_eq!(code, 0);
+    assert_eq!(stderr, "");
+    assert_eq!(stdout, "Moved group 4 \"Work\" to position 0.\n");
+}
+
+#[test]
+fn move_group_needs_an_index() {
+    let socket = TempSocket::new();
+    let cli = start_cli(
+        &["move-group", "Work"],
+        &socket.path,
+        &[("NOSTOS_TIMEOUT_MS", "200")],
+    );
+
+    let (code, stdout, stderr) = cli.wait();
+    assert_eq!(code, 1);
+    assert_eq!(stdout, "");
+    assert!(stderr.contains("needs --index"), "{stderr}");
+}

@@ -450,6 +450,7 @@ private final class NativeMessagingBridge {
                 "create-group",
                 "add-to-group",
                 "move-tabs",
+                "move-group",
                 "ungroup-tabs",
                 "update-group",
                 "update-tabs"

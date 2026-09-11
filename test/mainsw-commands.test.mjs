@@ -251,6 +251,37 @@ function createHarness({ windows = [1], tabs = [], groups = [] } = {}) {
         Object.assign(group, changes);
         return Promise.resolve(group);
       },
+      move(id, { index }) {
+        const group = state.groups.find((candidate) => candidate.id === id);
+        if (!group) {
+          return Promise.reject(new Error(`No group with id: ${id}.`));
+        }
+        const members = state.tabs
+          .filter((tab) => tab.groupId === id)
+          .sort((left, right) => left.index - right.index);
+        const windowId = group.windowId;
+        for (const tab of members) {
+          state.tabs.splice(state.tabs.indexOf(tab), 1);
+        }
+        const destination = state.tabs
+          .filter((tab) => tab.windowId === windowId)
+          .sort((left, right) => left.index - right.index);
+        const insertion =
+          index === -1 || index > destination.length
+            ? destination.length
+            : index;
+        destination.splice(insertion, 0, ...members);
+        destination.forEach((tab, position) => {
+          tab.index = position;
+        });
+        const destinationIds = new Set(destination.map((tab) => tab.id));
+        state.tabs = [
+          ...state.tabs.filter((tab) => !destinationIds.has(tab.id)),
+          ...destination
+        ];
+        reindex(windowId);
+        return Promise.resolve({ ...group, index: insertion });
+      },
       onCreated: event(),
       onMoved: event(),
       onRemoved: event(),
@@ -785,4 +816,93 @@ test("stale windows, missing groups, and missing tabs have clear codes", async (
   assert.equal(missingTabs.result.tabs[0].changed, true);
   assert.equal(missingTabs.result.tabs[1].ok, false);
   assert.equal(missingTabs.result.tabs[1].error.code, "tab-not-found");
+});
+
+test("move-group moves a whole group and reports its position", async () => {
+  const harness = createHarness({
+    windows: [1, 2],
+    tabs: [
+      { id: 1, windowId: 1, index: 0 },
+      { id: 2, windowId: 1, index: 1, groupId: 5 },
+      { id: 3, windowId: 1, index: 2, groupId: 5 },
+      { id: 4, windowId: 1, index: 3 }
+    ],
+    groups: [{ id: 5, windowId: 1, title: "Work", color: "blue" }]
+  });
+  const sourceId = await loadExtension(harness);
+
+  const moved = await sendCommand(harness, {
+    type: "move-group",
+    requestId: "req-move-group-1",
+    sourceId,
+    groupId: 5,
+    expectedWindowId: 1,
+    index: 0
+  });
+  assert.equal(moved.ok, true);
+  assert.deepEqual(moved.result, {
+    groupId: 5,
+    windowId: 1,
+    index: 0,
+    changed: true
+  });
+  assert.deepEqual(
+    [...harness.state.tabs]
+      .filter((tab) => tab.windowId === 1)
+      .sort((left, right) => left.index - right.index)
+      .map((tab) => tab.id),
+    [2, 3, 1, 4]
+  );
+
+  const appended = await sendCommand(harness, {
+    type: "move-group",
+    requestId: "req-move-group-2",
+    sourceId,
+    groupId: 5,
+    expectedWindowId: 1,
+    index: -1
+  });
+  assert.equal(appended.ok, true);
+  assert.equal(appended.result.index, 2);
+  assert.equal(appended.result.changed, true);
+  assert.deepEqual(
+    [...harness.state.tabs]
+      .filter((tab) => tab.windowId === 1)
+      .sort((left, right) => left.index - right.index)
+      .map((tab) => tab.id),
+    [1, 4, 2, 3]
+  );
+
+  const stale = await sendCommand(harness, {
+    type: "move-group",
+    requestId: "req-move-group-3",
+    sourceId,
+    groupId: 5,
+    expectedWindowId: 2,
+    index: 0
+  });
+  assert.equal(stale.ok, false);
+  assert.equal(stale.error.code, "stale-window");
+
+  const missing = await sendCommand(harness, {
+    type: "move-group",
+    requestId: "req-move-group-4",
+    sourceId,
+    groupId: 77,
+    expectedWindowId: 1,
+    index: 0
+  });
+  assert.equal(missing.ok, false);
+  assert.equal(missing.error.code, "group-not-found");
+
+  const badIndex = await sendCommand(harness, {
+    type: "move-group",
+    requestId: "req-move-group-5",
+    sourceId,
+    groupId: 5,
+    expectedWindowId: 1,
+    index: -5
+  });
+  assert.equal(badIndex.ok, false);
+  assert.equal(badIndex.error.code, "invalid-message");
 });

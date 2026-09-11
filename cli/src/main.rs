@@ -25,6 +25,7 @@ Usage:
   nostos switch <selector> [--mru] [--id]
   nostos close <selector>...
   nostos move <selector>... [--window <id>] [--index <n>]
+  nostos move-group <name|id> --index <n>
   nostos group <name> <selector>... [--color <color>]
   nostos group --add <name|id> <selector>...
   nostos update-group <name|id> [--title <t>] [--color <c>] [--collapsed]
@@ -42,6 +43,7 @@ Commands:
   switch <selector>    Activate a tab
   close                Close tabs
   move                 Move tabs within or across windows
+  move-group           Move a whole group to a position in the tab strip
   group <name>         Create a group from the selected tabs
   group --add          Add tabs to an existing group
   update-group         Change a group's title, color, or collapsed state
@@ -64,7 +66,7 @@ Options:
                        when passing ids read from "list --json", since a
                        number that is a valid list number selects by position
   --window <id>        Destination window for "move"
-  --index <n>          Destination index for "move"
+  --index <n>          Destination position for "move" or "move-group"
   --color <color>      Group color: grey, blue, red, yellow, green, pink,
                        purple, cyan, orange
   --add                Add to an existing group instead of creating one
@@ -160,6 +162,11 @@ enum Command {
         window: Option<i64>,
         index: Option<i64>,
         force_id: bool,
+        json: bool,
+    },
+    MoveGroup {
+        group: String,
+        index: i64,
         json: bool,
     },
     Group {
@@ -273,6 +280,9 @@ fn run(args: &[String]) -> Result<()> {
             force_id,
             json,
         } => run_move(&selectors, window, index, force_id, json),
+        Command::MoveGroup { group, index, json } => {
+            run_move_group(&group, index, json)
+        }
         Command::Group {
             title,
             selectors,
@@ -380,6 +390,7 @@ fn parse_args(args: &[String]) -> Result<Command> {
             }
         }),
         "move" => parse_move(rest),
+        "move-group" => parse_move_group(rest),
         "group" => parse_group(rest),
         "update-group" => parse_update_group(rest),
         "groups" => parse_groups(rest),
@@ -530,6 +541,50 @@ fn parse_move(args: &[String]) -> Result<Command> {
         force_id,
         json,
     })
+}
+
+fn parse_move_group(args: &[String]) -> Result<Command> {
+    let mut json = false;
+    let mut index = None;
+    let mut group = None;
+    let mut position = 0;
+    while position < args.len() {
+        match args[position].as_str() {
+            "--json" => json = true,
+            "--index" => {
+                let value = flag_value(args, &mut position, "--index")?;
+                let parsed = parse_number(&value, "--index")?;
+                if parsed < -1 {
+                    return Err(CliError::new(
+                        "\"--index\" must be -1 or greater.",
+                    ));
+                }
+                index = Some(parsed);
+            }
+            arg if arg.starts_with('-') => {
+                return Err(CliError::new(format!(
+                    "Unknown option for \"move-group\": {arg}"
+                )));
+            }
+            arg => {
+                if group.is_some() {
+                    return Err(CliError::new(format!(
+                        "Unexpected argument for \"move-group\": {arg}"
+                    )));
+                }
+                group = Some(arg.to_string());
+            }
+        }
+        position += 1;
+    }
+
+    let Some(group) = group else {
+        return Err(CliError::new("\"move-group\" needs a group name or id."));
+    };
+    let Some(index) = index else {
+        return Err(CliError::new("\"move-group\" needs --index."));
+    };
+    Ok(Command::MoveGroup { group, index, json })
 }
 
 fn parse_group(args: &[String]) -> Result<Command> {
@@ -950,6 +1005,34 @@ fn run_group(
     if !json {
         write_created_groups(&outcome, title, color)?;
         write_group_failures(&outcome)?;
+    }
+    finish_command(&outcome, json)
+}
+
+fn run_move_group(group: &str, index: i64, json: bool) -> Result<()> {
+    let timeout = command_timeout();
+    let mut bridge = Bridge::connect(&socket_path()?, timeout)?;
+    let resolved = {
+        let snapshot = bridge.wait_for_snapshot(timeout)?;
+        resolve_group(snapshot, group, None)?
+    };
+    let outcome = bridge.run_command(
+        "move-group",
+        json!({
+            "groupId": resolved.id,
+            "expectedWindowId": resolved.window_id,
+            "index": index,
+        }),
+        timeout,
+    )?;
+    if !json && outcome.parsed.ok {
+        let observed = outcome.raw["result"]["index"]
+            .as_i64()
+            .unwrap_or(index);
+        write_stdout(&format!(
+            "Moved group {} \"{}\" to position {observed}.\n",
+            resolved.id, resolved.title
+        ))?;
     }
     finish_command(&outcome, json)
 }

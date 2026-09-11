@@ -20,6 +20,7 @@ const COMMANDS = [
   "create-group",
   "add-to-group",
   "move-tabs",
+  "move-group",
   "ungroup-tabs",
   "update-group",
   "update-tabs"
@@ -1207,12 +1208,91 @@ async function executeMoveTabs(command) {
   return itemsOutcome(command.tabIds.map((tabId) => itemsById.get(tabId)));
 }
 
+async function executeMoveGroup(command) {
+  if (!Number.isInteger(command.groupId)) {
+    return {
+      ok: false,
+      error: invalidMessage("\"groupId\" must be a group id.")
+    };
+  }
+  if (!Number.isInteger(command.expectedWindowId)) {
+    return {
+      ok: false,
+      error: invalidMessage("\"expectedWindowId\" must be a window id.")
+    };
+  }
+  if (!Number.isInteger(command.index) || command.index < -1) {
+    return {
+      ok: false,
+      error: invalidMessage("\"index\" must be -1 or greater.")
+    };
+  }
+
+  let group;
+  try {
+    group = await chrome.tabGroups.get(command.groupId);
+  } catch (error) {
+    return { ok: false, error: chromeError(error) };
+  }
+  if (group.windowId !== command.expectedWindowId) {
+    return {
+      ok: false,
+      error: staleWindow(
+        `Group ${command.groupId} is in window ${group.windowId}, not ${command.expectedWindowId}.`
+      )
+    };
+  }
+
+  const before = await groupStripIndex(
+    command.groupId,
+    command.expectedWindowId
+  );
+  try {
+    await chrome.tabGroups.move(command.groupId, { index: command.index });
+  } catch (error) {
+    return { ok: false, error: chromeError(error) };
+  }
+
+  const after = await groupStripIndex(
+    command.groupId,
+    command.expectedWindowId
+  );
+  if (after === null) {
+    return {
+      ok: false,
+      error: commandFailure(
+        `Group ${command.groupId} disappeared during the move.`
+      )
+    };
+  }
+  return {
+    ok: true,
+    result: {
+      groupId: command.groupId,
+      windowId: command.expectedWindowId,
+      index: after,
+      changed: before !== after
+    }
+  };
+}
+
+/// The group's position in the tab strip, which is where its first tab sits.
+async function groupStripIndex(groupId, windowId) {
+  const tabs = await chrome.tabs.query({ windowId });
+  const members = tabs.filter((tab) => tab.groupId === groupId);
+  if (members.length === 0) {
+    return null;
+  }
+  return Math.min(...members.map((tab) => tab.index));
+}
+
 const commandHandlers = {
   "activate-tab": executeActivateTab,
   "close-tabs": executeCloseTabs,
   "create-group": executeCreateGroup,
   "add-to-group": executeAddToGroup,
   "move-tabs": executeMoveTabs,
+  "move-group": executeMoveGroup,
   "ungroup-tabs": executeUngroupTabs,
   "update-group": executeUpdateGroup,
   "update-tabs": executeUpdateTabs

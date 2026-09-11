@@ -297,5 +297,4 @@ wait until there is a concrete consumer.
 ## Future
 
 - launchd-managed broker for app-independent access.
-- `move-group` for moving whole groups.
 - MCP server over the same engine.

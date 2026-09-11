@@ -333,6 +333,7 @@ speak the socket directly send the same JSON.
 | `activate-tab` | `tabId` | `{}` |
 | `close-tabs` | `tabIds` | `{ tabs: [per-tab] }` |
 | `move-tabs` | `tabIds`, `destination: { windowId?, index? }` | `{ tabs: [per-tab with observed state] }` |
+| `move-group` | `groupId`, `expectedWindowId`, `index` | `{ groupId, windowId, index, changed }` |
 | `create-group` | `tabIds`, `title`, `color?`, `windowPolicy: "per-window"` | `{ groups: [per-window] }` |
 | `add-to-group` | `groupId`, `expectedWindowId`, `tabIds` | `{ groupId, tabs: [per-tab] }` |
 | `ungroup-tabs` | `tabIds` | `{ tabs: [per-tab with changed] }` |
@@ -385,6 +386,9 @@ and never moves tabs between windows. Items are keyed by window:
 - `move-tabs` rejects: a grouped tab crossing windows, moving a subset of a
   group, an ungrouped tab targeting another group's interior, and batches
   mixing pinned and unpinned tabs. Pinned state is preserved and reported.
+- `move-group` moves a whole group within its window. `index` is a tab-strip
+  position (`-1` appends), `expectedWindowId` is a stale-state precondition,
+  and `changed` reports whether the position actually moved.
 - `create-group` and `add-to-group` reject pinned tabs; `update-tabs` rejects
   pinning a grouped tab.
 - `add-to-group` requires every tab in `expectedWindowId`, which is a

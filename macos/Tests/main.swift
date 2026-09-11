@@ -619,6 +619,7 @@ private func producerHello(sourceId: String) -> HelloMessage {
             "create-group",
             "add-to-group",
             "move-tabs",
+            "move-group",
             "ungroup-tabs",
             "update-group",
             "update-tabs"

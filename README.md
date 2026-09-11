@@ -209,6 +209,7 @@ one.
 ```sh
 nostos close 3 5              # close tabs 3 and 5 in list order
 nostos move 2 --window 1 --index 0
+nostos move-group Work --index 0
 nostos group "Work" 1 2 3 --color blue
 nostos group --add Work 7     # add tab 7 to the group named Work
 nostos update-group Work --title "Deep Work" --collapsed
@@ -218,10 +219,11 @@ nostos mute 6 ; nostos unmute 6
 nostos groups                 # list groups, colors, sizes, and windows
 ```
 
-Groups are identified by a numeric id or, for `group --add` and
-`update-group`, by a case-insensitive title match. A title that matches more
-than one group prints the candidate ids. `group` creates one group per window
-when the selected tabs span windows and never moves tabs between windows;
+Groups are identified by a numeric id or, for `group --add`,
+`update-group`, and `move-group`, by a case-insensitive title match. A title
+that matches more than one group prints the candidate ids. `group` creates
+one group per window when the selected tabs span windows and never moves
+tabs between windows; `move-group` repositions a whole group in the strip;
 `move` refuses to pull tabs out of a group, move a group across windows, or
 mix pinned and unpinned tabs. `pin` refuses a grouped tab until it is
 ungrouped. Every tab command and `groups` supports `--json`: commands print
@@ -319,6 +321,8 @@ nostos group "YouTube" --id $ids --color red
 
 - `move ... --index -1` appends to the end of the window; `move` also rejects
   batches that mix pinned and unpinned tabs.
+- `move-group <name|id> --index N` reorders an existing group directly; the
+  index is a tab-strip position and `-1` appends.
 - `create-group` and `add-to-group` reject pinned tabs; unpin first.
 - `groups --json` returns each group's member `tabIds`, so one call verifies
   membership; `list --json` gives each tab's `position` and `groupId`.

@@ -184,6 +184,7 @@ test("native host negotiates the producer hello and routes results to the origin
         "create-group",
         "add-to-group",
         "move-tabs",
+        "move-group",
         "ungroup-tabs",
         "update-group",
         "update-tabs"
