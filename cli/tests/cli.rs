@@ -4,7 +4,7 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
@@ -187,6 +187,9 @@ fn start_cli(args: &[&str], socket: &Path, envs: &[(&str, &str)]) -> Cli {
     command
         .args(args)
         .env("NOSTOS_SOCKET_PATH", socket)
+        // Tests drive snapshots by hand, so read-your-writes waiting is off
+        // unless a test opts back in.
+        .env("NOSTOS_REFRESH_TIMEOUT_MS", "0")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -1423,4 +1426,90 @@ fn id_applies_to_move_and_group_selectors() {
     let (code, stdout, _) = cli.wait();
     assert_eq!(code, 0);
     assert_eq!(stdout, "Created 1 group.\n");
+}
+
+#[test]
+fn mutations_wait_for_a_newer_snapshot_before_exiting() {
+    let socket = TempSocket::new();
+    let app = FakeApp::start(&socket.path);
+    let cli = start_cli(
+        &["mute", "1"],
+        &socket.path,
+        &[("NOSTOS_REFRESH_TIMEOUT_MS", "2000")],
+    );
+    let mut client = app.accept();
+    client.expect_hello();
+    client.send(&snapshot());
+
+    let request = client.expect_command("update-tabs");
+    client.complete_command(
+        &request,
+        json!({ "tabs": [{ "tabId": 5, "ok": true, "changed": true }] }),
+    );
+
+    let started = Instant::now();
+    std::thread::sleep(Duration::from_millis(250));
+    let mut newer = snapshot();
+    newer["revision"] = json!(8);
+    client.send(&newer);
+
+    let (code, stdout, stderr) = cli.wait();
+    let elapsed = started.elapsed();
+    assert_eq!(code, 0);
+    assert_eq!(stderr, "");
+    assert_eq!(stdout, "Muted 1 tab.\n");
+    assert!(
+        elapsed >= Duration::from_millis(150),
+        "The CLI must wait for the refreshed snapshot; waited {elapsed:?}"
+    );
+}
+
+#[test]
+fn mutations_do_not_fail_when_no_refresh_arrives() {
+    let socket = TempSocket::new();
+    let app = FakeApp::start(&socket.path);
+    let cli = start_cli(
+        &["mute", "1"],
+        &socket.path,
+        &[("NOSTOS_REFRESH_TIMEOUT_MS", "200")],
+    );
+    let mut client = app.accept();
+    client.expect_hello();
+    client.send(&snapshot());
+
+    let request = client.expect_command("update-tabs");
+    client.complete_command(
+        &request,
+        json!({ "tabs": [{ "tabId": 5, "ok": true, "changed": true }] }),
+    );
+
+    let (code, stdout, stderr) = cli.wait();
+    assert_eq!(code, 0, "A missing refresh must not fail the command");
+    assert_eq!(stderr, "");
+    assert_eq!(stdout, "Muted 1 tab.\n");
+}
+
+#[test]
+fn switch_does_not_wait_for_a_refresh() {
+    let socket = TempSocket::new();
+    let app = FakeApp::start(&socket.path);
+    let cli = start_cli(
+        &["switch", "1"],
+        &socket.path,
+        &[("NOSTOS_REFRESH_TIMEOUT_MS", "2000")],
+    );
+    let mut client = app.accept();
+    client.expect_hello();
+    client.send(&snapshot());
+    client.complete_activation(5);
+
+    let started = Instant::now();
+    let (code, stdout, _) = cli.wait();
+    let elapsed = started.elapsed();
+    assert_eq!(code, 0);
+    assert_eq!(stdout, "Switched to Gmail (mail.google.com)\n");
+    assert!(
+        elapsed < Duration::from_millis(1000),
+        "Switching must not wait for a refresh; took {elapsed:?}"
+    );
 }

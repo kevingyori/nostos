@@ -16,6 +16,7 @@ use crate::{CliError, Result};
 const CONNECT_RETRY_MS: u64 = 50;
 const MAX_JSON_LINE_BYTES: usize = 8 * 1024 * 1024;
 const READ_CHUNK_BYTES: usize = 64 * 1024;
+const DEFAULT_REFRESH_TIMEOUT_MS: u64 = 1_500;
 
 pub struct ConnectedSnapshot {
     pub raw: Value,
@@ -152,6 +153,11 @@ impl Bridge {
                      Open or update the Nostos app and try again.",
                 )
             })?;
+        let resolved_revision = self
+            .snapshot
+            .as_ref()
+            .map(|snapshot| snapshot.parsed.revision)
+            .unwrap_or(0);
         let request_id = request_id();
         let mut message = serde_json::json!({
             "type": command,
@@ -181,7 +187,18 @@ impl Bridge {
                     }
                     if let Some(parsed) = parse_command_result(&value) {
                         if parsed.request_id == request_id {
-                            return Ok(CommandOutcome { raw: value, parsed });
+                            let outcome = CommandOutcome { raw: value, parsed };
+                            // Give the next command in a script a fresh state
+                            // to resolve against. Activation is excluded to
+                            // keep the switching path fast.
+                            if outcome.parsed.ok && command != "activate-tab" {
+                                self.wait_for_refresh(
+                                    &source_id,
+                                    resolved_revision,
+                                    refresh_timeout(),
+                                );
+                            }
+                            return Ok(outcome);
                         }
                     }
                 }
@@ -199,6 +216,52 @@ impl Bridge {
             }
         }
     }
+
+    /// After a successful mutation, waits briefly for the snapshot the
+    /// mutation triggers, so a script's next command resolves against state
+    /// that includes this change. Best effort: the result is already known
+    /// and is never turned into an error here.
+    fn wait_for_refresh(&mut self, source_id: &str, revision: i64, timeout: Duration) {
+        if self.has_newer_snapshot(source_id, revision) {
+            return;
+        }
+        let deadline = Instant::now() + timeout;
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return;
+            }
+            match self.connection.messages.recv_timeout(remaining) {
+                Ok(Incoming::Message(value)) => {
+                    if let Some(parsed) = parse_snapshot(&value) {
+                        self.snapshot = Some(ConnectedSnapshot { raw: value, parsed });
+                        if self.has_newer_snapshot(source_id, revision) {
+                            return;
+                        }
+                    }
+                }
+                Ok(Incoming::Error(_)) => return,
+                Err(RecvTimeoutError::Timeout) => return,
+                Err(RecvTimeoutError::Disconnected) => return,
+            }
+        }
+    }
+
+    fn has_newer_snapshot(&self, source_id: &str, revision: i64) -> bool {
+        self.snapshot.as_ref().is_some_and(|snapshot| {
+            snapshot.parsed.source_id.as_deref() == Some(source_id)
+                && snapshot.parsed.revision > revision
+        })
+    }
+}
+
+fn refresh_timeout() -> Duration {
+    std::env::var("NOSTOS_REFRESH_TIMEOUT_MS")
+        .ok()
+        .and_then(|value| value.parse::<f64>().ok())
+        .filter(|value| value.is_finite() && *value >= 0.0)
+        .map(|milliseconds| Duration::from_secs_f64(milliseconds / 1000.0))
+        .unwrap_or(Duration::from_millis(DEFAULT_REFRESH_TIMEOUT_MS))
 }
 
 enum Incoming {
