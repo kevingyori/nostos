@@ -246,9 +246,11 @@ output, and a code for every failure. The full wire reference is in
 [docs/protocol.md](docs/protocol.md).
 
 Selectors — a list number, a tab id, or a case-insensitive title/URL
-substring — are resolved client-side against the latest snapshot. Prefer tab
-ids: read them from `nostos list --json` and pass those. List numbers depend
-on the current order, and an ambiguous text match is an error, not a guess.
+substring — are resolved client-side against the latest snapshot. A bare
+number is a list number whenever it is a valid position, so pass ids read
+from `nostos list --json` with `--id`; that flag is on every tab command.
+The JSON also carries each tab's `position` if you want to work in list
+numbers. An ambiguous text match is an error, not a guess.
 
 Machine-readable output:
 
@@ -297,6 +299,32 @@ Failures that never reach Chrome use the same `nostos: <message>` stderr
 prefix and exit `1`: an ambiguous selector (narrow it or pass an id), an
 unknown list number (refresh `list`), "Nostos is not running" (open the app),
 and "Chrome is not connected" (open Chrome or reload the extension).
+
+#### Bulk reorganization recipe
+
+Groups appear in the strip where their leftmost tab is, and `move` refuses
+to insert an ungrouped tab into a group's interior, so the deterministic way
+to build an ordered strip is right to left: append each group's tabs, group
+them there, and leave loose tabs for last. Movement is not atomic; each item
+reports its own outcome.
+
+```sh
+# Collect ids once, then pass them with --id; positions shift as you move.
+ids=$(nostos list --json \
+  | jq -r '.tabs[] | select(.url | test("youtube\\.com")) | .id')
+
+nostos move --id --index -1 $ids          # append the batch at the right edge
+nostos group "YouTube" --id $ids --color red
+```
+
+- `move ... --index -1` appends to the end of the window; `move` also rejects
+  batches that mix pinned and unpinned tabs.
+- `create-group` and `add-to-group` reject pinned tabs; unpin first.
+- `groups --json` returns each group's member `tabIds`, so one call verifies
+  membership; `list --json` gives each tab's `position` and `groupId`.
+- After a successful mutation the CLI waits for a refreshed snapshot before
+  exiting, so the next command sees the change. Never auto-retry an
+  `outcome-unknown`; re-read `list` and decide.
 
 ### Architecture
 
