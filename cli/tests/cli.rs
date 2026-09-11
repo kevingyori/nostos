@@ -1057,7 +1057,10 @@ fn group_creates_one_group_per_window() {
     let (code, stdout, stderr) = cli.wait();
     assert_eq!(code, 0);
     assert_eq!(stderr, "");
-    assert_eq!(stdout, "Created 2 groups.\n");
+    assert_eq!(
+        stdout,
+        "Created group 4 \"Work\" (blue, 2 tabs, window 1)\nCreated group 8 \"Work\" (blue, 1 tab, window 2)\n"
+    );
 }
 
 #[test]
@@ -1458,7 +1461,10 @@ fn id_applies_to_move_and_group_selectors() {
     );
     let (code, stdout, _) = cli.wait();
     assert_eq!(code, 0);
-    assert_eq!(stdout, "Created 1 group.\n");
+    assert_eq!(
+        stdout,
+        "Created group 9 \"Work\" (2 tabs, window 1)\n"
+    );
 }
 
 #[test]

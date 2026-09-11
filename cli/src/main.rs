@@ -948,10 +948,7 @@ fn run_group(
     }
     let outcome = bridge.run_command("create-group", fields, timeout)?;
     if !json {
-        let created = count_group_items(&outcome);
-        if created > 0 {
-            write_stdout(&count_message("Created", created, "group"))?;
-        }
+        write_created_groups(&outcome, title, color)?;
         write_group_failures(&outcome)?;
     }
     finish_command(&outcome, json)
@@ -1170,11 +1167,32 @@ fn successful_tab_count(outcome: &CommandOutcome) -> usize {
         .count()
 }
 
-fn count_group_items(outcome: &CommandOutcome) -> usize {
-    result_items(outcome, "groups")
-        .iter()
-        .filter(|item| item["ok"] == true)
-        .count()
+/// Reports each created group with its id, in request order, so callers do
+/// not need another snapshot to learn what was made.
+fn write_created_groups(
+    outcome: &CommandOutcome,
+    title: &str,
+    color: Option<&str>,
+) -> Result<()> {
+    for item in result_items(outcome, "groups") {
+        if item["ok"] != true {
+            continue;
+        }
+        let group_id = item["groupId"].as_i64().unwrap_or_default();
+        let window_id = item["windowId"].as_i64().unwrap_or_default();
+        let tab_count = item["tabIds"]
+            .as_array()
+            .map(|tab_ids| tab_ids.len())
+            .unwrap_or(0);
+        let color = color
+            .map(|color| format!("{color}, "))
+            .unwrap_or_default();
+        write_stdout(&format!(
+            "Created group {group_id} \"{title}\" ({color}{}, window {window_id})\n",
+            count_phrase(tab_count, "tab")
+        ))?;
+    }
+    Ok(())
 }
 
 fn item_error(item: &Value) -> String {
