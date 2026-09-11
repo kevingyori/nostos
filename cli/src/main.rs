@@ -68,17 +68,53 @@ Options:
 "#;
 
 #[derive(Debug)]
-pub struct CliError(String);
+pub struct CliError {
+    message: String,
+    code: Option<String>,
+    reported: bool,
+}
 
 impl CliError {
     pub fn new(message: impl Into<String>) -> Self {
-        CliError(message.into())
+        CliError {
+            message: message.into(),
+            code: None,
+            reported: false,
+        }
+    }
+
+    /// A failure with a machine-readable code, printed as JSON when the
+    /// command was asked for `--json` output.
+    pub fn coded(code: impl Into<String>, message: impl Into<String>) -> Self {
+        CliError {
+            message: message.into(),
+            code: Some(code.into()),
+            reported: false,
+        }
+    }
+
+    /// A failure whose machine-readable document was already printed, so the
+    /// top level must only set the exit code.
+    pub fn reported(code: impl Into<String>, message: impl Into<String>) -> Self {
+        CliError {
+            message: message.into(),
+            code: Some(code.into()),
+            reported: true,
+        }
+    }
+
+    pub fn code(&self) -> Option<&str> {
+        self.code.as_deref()
+    }
+
+    pub fn was_reported(&self) -> bool {
+        self.reported
     }
 }
 
 impl std::fmt::Display for CliError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str(&self.0)
+        formatter.write_str(&self.message)
     }
 }
 
@@ -147,9 +183,34 @@ enum Command {
 }
 
 fn main() {
-    if let Err(error) = run() {
-        let _ = writeln!(std::io::stderr(), "nostos: {error}");
+    let args: Vec<String> = env::args().skip(1).collect();
+    let json_errors = args.iter().any(|arg| arg == "--json");
+    if let Err(error) = run(&args) {
+        if error.was_reported() {
+            // The machine-readable document is already on stdout.
+            let _ = writeln!(std::io::stderr(), "nostos: {error}");
+        } else if json_errors {
+            print_error_json(&error);
+        } else {
+            let _ = writeln!(std::io::stderr(), "nostos: {error}");
+        }
         std::process::exit(1);
+    }
+}
+
+/// `--json` means stdout is always machine-readable, including failures that
+/// never reach Chrome. Without it, errors stay on stderr.
+fn print_error_json(error: &CliError) {
+    let document = json!({
+        "ok": false,
+        "error": {
+            "code": error.code().unwrap_or("command-failed"),
+            "message": error.to_string(),
+            "retryable": false,
+        }
+    });
+    if let Ok(output) = serde_json::to_string_pretty(&document) {
+        let _ = writeln!(std::io::stdout(), "{output}");
     }
 }
 
@@ -173,9 +234,8 @@ fn write_stderr(output: &str) -> Result<()> {
     })
 }
 
-fn run() -> Result<()> {
-    let args: Vec<String> = env::args().skip(1).collect();
-    match parse_args(&args)? {
+fn run(args: &[String]) -> Result<()> {
+    match parse_args(args)? {
         Command::Help => write_stdout(HELP),
         Command::List { json, mru } => run_list(json, mru),
         Command::Switch {
@@ -235,7 +295,7 @@ fn parse_args(args: &[String]) -> Result<Command> {
     }
 
     let rest = &args[1..];
-    match first.as_str() {
+    let parsed = match first.as_str() {
         "list" => parse_list(rest),
         "switch" => parse_switch(rest),
         "close" => parse_tab_command("close", rest, |selectors, json| {
@@ -271,7 +331,9 @@ fn parse_args(args: &[String]) -> Result<Command> {
         _ => Err(CliError::new(format!(
             "Unknown command: {first}. Run \"nostos --help\" for usage."
         ))),
-    }
+    };
+    // Bad arguments are a malformed request, distinct from runtime failures.
+    parsed.map_err(|error| CliError::coded("invalid-message", error.to_string()))
 }
 
 fn parse_list(args: &[String]) -> Result<Command> {
@@ -840,6 +902,20 @@ fn finish_command(outcome: &CommandOutcome, json: bool) -> Result<()> {
             CliError::new(format!("Could not encode the command result: {error}"))
         })?;
         write_stdout(&format!("{output}\n"))?;
+        if outcome.parsed.ok {
+            return Ok(());
+        }
+        let message = match &outcome.parsed.error {
+            Some(error) => describe_protocol_error(error),
+            None => "The command failed without a detailed error.".to_string(),
+        };
+        let code = outcome
+            .parsed
+            .error
+            .as_ref()
+            .map(|error| error.code.clone())
+            .unwrap_or_else(|| "command-failed".to_string());
+        return Err(CliError::reported(code, message));
     }
     ensure_command_ok(outcome)
 }
@@ -966,7 +1042,10 @@ fn resolve_group(
 ) -> Result<ResolvedGroup> {
     let trimmed = selector.trim();
     if trimmed.is_empty() {
-        return Err(CliError::new("A group selector cannot be empty."));
+        return Err(CliError::coded(
+            "invalid-message",
+            "A group selector cannot be empty.",
+        ));
     }
 
     let in_window =
@@ -975,11 +1054,14 @@ fn resolve_group(
     if let Ok(id) = trimmed.parse::<i64>() {
         if let Some(group) = snapshot.parsed.groups.iter().find(|group| group.id == id) {
             if !in_window(group) {
-                return Err(CliError::new(format!(
-                    "Group {id} is in window {}, not window {}.",
-                    group.window_id,
-                    window_id.unwrap_or_default()
-                )));
+                return Err(CliError::coded(
+                    "stale-window",
+                    format!(
+                        "Group {id} is in window {}, not window {}.",
+                        group.window_id,
+                        window_id.unwrap_or_default()
+                    ),
+                ));
             }
             return Ok(resolved_group(group));
         }
@@ -994,9 +1076,10 @@ fn resolve_group(
         .filter(|group| group.title.to_lowercase().contains(&needle))
         .collect();
     if matches.is_empty() {
-        return Err(CliError::new(format!(
-            "No open group matches \"{selector}\"."
-        )));
+        return Err(CliError::coded(
+            "group-not-found",
+            format!("No open group matches \"{selector}\"."),
+        ));
     }
     if matches.len() > 1 {
         let mut message = format!("\"{selector}\" matches {} groups:", matches.len());
@@ -1009,7 +1092,7 @@ fn resolve_group(
             ));
         }
         message.push_str("\nUse a group id or a narrower name.");
-        return Err(CliError::new(message));
+        return Err(CliError::coded("ambiguous-match", message));
     }
     Ok(resolved_group(matches[0]))
 }
@@ -1081,22 +1164,33 @@ fn resolve_tab<'a>(
     let tabs = ordered_tabs(snapshot, mru);
     let trimmed = selector.trim();
     if trimmed.is_empty() {
-        return Err(CliError::new("\"switch\" needs a non-empty tab selector."));
+        return Err(CliError::coded(
+            "invalid-message",
+            "\"switch\" needs a non-empty tab selector.",
+        ));
     }
 
     let numeric = trimmed.bytes().all(|byte| byte.is_ascii_digit());
     if force_id {
         if !numeric {
-            return Err(CliError::new(format!("\"{selector}\" is not a tab id.")));
+            return Err(CliError::coded(
+                "invalid-message",
+                format!("\"{selector}\" is not a tab id."),
+            ));
         }
         let Ok(id) = trimmed.parse::<i64>() else {
-            return Err(CliError::new(format!("No open tab has id {trimmed}.")));
+            return Err(CliError::coded(
+                "tab-not-found",
+                format!("No open tab has id {trimmed}."),
+            ));
         };
         return tabs
             .iter()
             .find(|tab| tab.id == id)
             .copied()
-            .ok_or_else(|| CliError::new(format!("No open tab has id {id}.")));
+            .ok_or_else(|| {
+                CliError::coded("tab-not-found", format!("No open tab has id {id}."))
+            });
     }
 
     if numeric {
@@ -1107,13 +1201,19 @@ fn resolve_tab<'a>(
             if let Some(tab) = tabs.iter().find(|tab| tab.id == number).copied() {
                 return Ok(tab);
             }
-            return Err(CliError::new(format!(
-                "There is no tab {number}. Run \"nostos list\" to see the current tabs."
-            )));
+            return Err(CliError::coded(
+                "tab-not-found",
+                format!(
+                    "There is no tab {number}. Run \"nostos list\" to see the current tabs."
+                ),
+            ));
         }
-        return Err(CliError::new(format!(
-            "There is no tab {trimmed}. Run \"nostos list\" to see the current tabs."
-        )));
+        return Err(CliError::coded(
+            "tab-not-found",
+            format!(
+                "There is no tab {trimmed}. Run \"nostos list\" to see the current tabs."
+            ),
+        ));
     }
 
     let needle = trimmed.to_lowercase();
@@ -1128,9 +1228,10 @@ fn resolve_tab<'a>(
         .map(|(index, tab)| (*tab, index))
         .collect();
     if matches.is_empty() {
-        return Err(CliError::new(format!(
-            "No open tab matches \"{selector}\"."
-        )));
+        return Err(CliError::coded(
+            "tab-not-found",
+            format!("No open tab matches \"{selector}\"."),
+        ));
     }
     if matches.len() > 1 {
         let mut message = format!("\"{selector}\" matches {} tabs:", matches.len());
@@ -1143,7 +1244,7 @@ fn resolve_tab<'a>(
             ));
         }
         message.push_str("\nUse a number from the list or narrow the text.");
-        return Err(CliError::new(message));
+        return Err(CliError::coded("ambiguous-match", message));
     }
     Ok(matches[0].0)
 }

@@ -1201,3 +1201,75 @@ fn groups_json_includes_member_tab_ids() {
         ])
     );
 }
+
+#[test]
+fn groups_prints_nothing_when_there_are_none() {
+    let socket = TempSocket::new();
+    let app = FakeApp::start(&socket.path);
+    let cli = start_cli(&["groups"], &socket.path, &[]);
+    let mut client = app.accept();
+    client.expect_hello();
+    client.send(&snapshot());
+
+    let (code, stdout, stderr) = cli.wait();
+    assert_eq!(code, 0);
+    assert_eq!(stdout, "");
+    assert_eq!(stderr, "");
+}
+
+#[test]
+fn close_reports_an_unknown_selector_without_sending_a_command() {
+    let socket = TempSocket::new();
+    let app = FakeApp::start(&socket.path);
+    let cli = start_cli(&["close", "99"], &socket.path, &[]);
+    let mut client = app.accept();
+    client.expect_hello();
+    client.send(&snapshot());
+
+    let (code, stdout, stderr) = cli.wait();
+    assert_eq!(code, 1);
+    assert_eq!(stdout, "");
+    assert!(stderr.contains("There is no tab 99."), "{stderr}");
+    assert!(stderr.contains("nostos list"), "{stderr}");
+}
+
+#[test]
+fn json_reports_ambiguous_selectors_with_a_code() {
+    let socket = TempSocket::new();
+    let app = FakeApp::start(&socket.path);
+    let cli = start_cli(&["close", "g", "--json"], &socket.path, &[]);
+    let mut client = app.accept();
+    client.expect_hello();
+    client.send(&snapshot());
+
+    let (code, stdout, stderr) = cli.wait();
+    assert_eq!(code, 1);
+    assert_eq!(stderr, "");
+    let parsed: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(parsed["ok"], false);
+    assert_eq!(parsed["error"]["code"], "ambiguous-match");
+    assert!(
+        parsed["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("matches 2 tabs"),
+        "{stdout}"
+    );
+}
+
+#[test]
+fn json_reports_an_unreachable_app_with_a_code() {
+    let socket = TempSocket::new();
+    let cli = start_cli(
+        &["list", "--json"],
+        &socket.path,
+        &[("NOSTOS_TIMEOUT_MS", "200")],
+    );
+
+    let (code, stdout, stderr) = cli.wait();
+    assert_eq!(code, 1);
+    assert_eq!(stderr, "");
+    let parsed: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(parsed["ok"], false);
+    assert_eq!(parsed["error"]["code"], "app-not-running");
+}

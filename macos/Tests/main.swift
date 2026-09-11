@@ -882,6 +882,125 @@ private func testBridgeRoutesGenericCommands() throws {
     )
 }
 
+private func testBridgeCommandPreconditions() throws {
+    let socketPath = "/tmp/nostos-swift-command-failures-\(getpid()).sock"
+    defer {
+        try? FileManager.default.removeItem(atPath: socketPath)
+    }
+
+    let bridge = TabBridge(socketPath: socketPath)
+    try bridge.start()
+    defer { bridge.stop() }
+
+    let tool = try connectClient(to: socketPath)
+    defer { Darwin.close(tool) }
+    try sendMessage(consumerHello(), to: tool)
+    _ = try readMessage(HelloResultMessage.self, from: tool)
+
+    // Without a producer there is nothing to route to.
+    let first = CloseTabsCommand(
+        type: "close-tabs",
+        requestId: "close-1",
+        sourceId: "source-1",
+        tabIds: [1]
+    )
+    try sendMessage(first, to: tool)
+    guard let noSource = try readMessage(CommandResult.self, from: tool) else {
+        throw TestFailure(
+            description: "Bridge must reject commands without a source."
+        )
+    }
+    try expect(
+        !noSource.ok && noSource.error?.code == "source-disconnected",
+        "Commands without a connected producer must fail with source-disconnected."
+    )
+
+    let host = try connectClient(to: socketPath)
+    defer { Darwin.close(host) }
+    try sendMessage(producerHello(sourceId: "source-1"), to: host)
+    _ = try readMessage(HelloResultMessage.self, from: host)
+    try sendMessage(
+        TabsSnapshot(
+            type: "tabs-snapshot",
+            sourceId: "source-1",
+            profileId: "profile-1",
+            revision: 1,
+            generatedAt: 1,
+            activeTabId: 1,
+            tabs: [tab(id: 1, active: true), tab(id: 2)]
+        ),
+        to: host
+    )
+    // The consumer subscribed before the source existed, so it receives the
+    // broadcast snapshot before any command result.
+    _ = try readMessage(TabsSnapshot.self, from: tool)
+
+    // A duplicate requestId is rejected while the first is in flight.
+    try sendMessage(first, to: tool)
+    guard try readMessage(CloseTabsCommand.self, from: host) != nil else {
+        throw TestFailure(description: "Bridge must dispatch the first command.")
+    }
+    try sendMessage(first, to: tool)
+    guard let duplicate = try readMessage(CommandResult.self, from: tool) else {
+        throw TestFailure(
+            description: "Bridge must reject duplicate request ids."
+        )
+    }
+    try expect(
+        !duplicate.ok && duplicate.error?.code == "invalid-message",
+        "A duplicate in-flight requestId must fail with invalid-message."
+    )
+
+    let completion = CommandResult(
+        requestId: "close-1",
+        command: "close-tabs",
+        sourceId: "source-1",
+        ok: true,
+        result: .object([:])
+    )
+    try sendMessage(completion, to: host)
+    guard let relayed = try readMessage(CommandResult.self, from: tool) else {
+        throw TestFailure(
+            description: "Bridge must answer the original command."
+        )
+    }
+    try expect(
+        relayed == completion,
+        "The original command must still complete after a duplicate was rejected."
+    )
+
+    // The in-flight cap is 64 per consumer; the 65th command is rejected.
+    for index in 0..<64 {
+        try sendMessage(
+            CloseTabsCommand(
+                type: "close-tabs",
+                requestId: "cap-\(index)",
+                sourceId: "source-1",
+                tabIds: [1]
+            ),
+            to: tool
+        )
+    }
+    try sendMessage(
+        CloseTabsCommand(
+            type: "close-tabs",
+            requestId: "cap-overflow",
+            sourceId: "source-1",
+            tabIds: [1]
+        ),
+        to: tool
+    )
+    guard let overflow = try readMessage(CommandResult.self, from: tool) else {
+        throw TestFailure(
+            description: "Bridge must reject commands over the in-flight cap."
+        )
+    }
+    try expect(
+        !overflow.ok && overflow.error?.code == "too-many-commands",
+        "The command after the in-flight cap must fail with too-many-commands."
+    )
+}
+
 private func testBridgeRoutesResultsOnlyToOrigin() throws {
     let socketPath = "/tmp/nostos-swift-origin-\(getpid()).sock"
     defer {
@@ -1282,6 +1401,7 @@ do {
     try testBridgeAcceptsImagesBeforeFirstSnapshot()
     try testBridgeServesV1ToolClients()
     try testBridgeRoutesGenericCommands()
+    try testBridgeCommandPreconditions()
     try testBridgeRoutesResultsOnlyToOrigin()
     try testBridgeReportsUnknownOutcomes()
     try testKeyboardRouting()

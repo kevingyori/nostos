@@ -239,6 +239,56 @@ not running; set `NOSTOS_TIMEOUT_MS` to change that. The app's menu has
 **Install Command Line Tool...**, which links the bundled binary into
 `/usr/local/bin` (or `~/.local/bin` when `/usr/local/bin` is not writable).
 
+### For agents
+
+`nostos` is built for scripted tab management: one-shot commands, stable
+output, and a code for every failure. The full wire reference is in
+[docs/protocol.md](docs/protocol.md).
+
+Selectors — a list number, a tab id, or a case-insensitive title/URL
+substring — are resolved client-side against the latest snapshot. Prefer tab
+ids: read them from `nostos list --json` and pass those. List numbers depend
+on the current order, and an ambiguous text match is an error, not a guess.
+
+Machine-readable output:
+
+- `nostos list --json` prints the snapshot described under [Message
+  interface](#message-interface): a flat `tabs` array with every field, plus
+  the `groups` those tabs reference. `groupId` is `null` for ungrouped tabs.
+- `nostos groups --json` prints
+  `[{ "id", "windowId", "title", "color", "collapsed", "tabIds" }]`, ordered
+  by window then id.
+- `nostos close --json` and every other tab command print the full
+  `command-result`: `requestId`, `command`, `sourceId`, `ok`, and `result`
+  and/or `error`. `result.tabs` carries per-tab outcomes in request order.
+
+Exit codes: `0` when everything requested succeeded, `1` for any failure,
+including a partial one. In text mode a partial failure prints the successful
+summary on stdout and per-tab failures on stderr. With `--json`, stdout is
+always one JSON document: the full `command-result` for a command that ran,
+or `{ "ok": false, "error": { "code", "message" } }` for a failure that never
+reached Chrome (bad arguments, an ambiguous selector, or an unreachable app
+or source). The process exit code is the reliable success signal.
+
+What to do after an error:
+
+| Error | Action |
+| --- | --- |
+| `source-disconnected`, `too-many-commands` | Retryable. Re-read the snapshot and retry. |
+| `outcome-unknown` | The mutation may or may not have run. Never retry blindly; re-read `nostos list` and decide. |
+| `tab-not-found`, `group-not-found`, `stale-window` | Ids are session-scoped and stale. Re-read `nostos list` / `nostos groups` and re-resolve. |
+| `ambiguous-match` | The selector matched several tabs or groups. Use an id or narrow the text. |
+| `precondition-failed` | Fix the request: ungroup before pinning, move whole groups, keep one window per group command. |
+| `partial-failure` | Read `result.tabs`: finished items are done; retry failed items individually. |
+| `invalid-message` | Bad arguments or payload; fix the request. |
+| `app-not-running` | Open the Nostos app. |
+| `command-failed` | Not retryable as-is; inspect the message. |
+
+Failures that never reach Chrome use the same `nostos: <message>` stderr
+prefix and exit `1`: an ambiguous selector (narrow it or pass an id), an
+unknown list number (refresh `list`), "Nostos is not running" (open the app),
+and "Chrome is not connected" (open Chrome or reload the extension).
+
 ### Architecture
 
 Three processes run independently:

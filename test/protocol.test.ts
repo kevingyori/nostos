@@ -3,9 +3,13 @@ import test from "node:test";
 import {
   BoundedLineQueue,
   encodeNativeMessage,
+  isCommand,
+  isTabGroup,
+  isTabsSnapshot,
   JsonLineDecoder,
   NativeMessageDecoder,
-  negotiateVersion
+  negotiateVersion,
+  SUPPORTED_COMMANDS
 } from "../src/protocol.js";
 
 test("native message decoder handles split and consecutive messages", () => {
@@ -91,4 +95,98 @@ test("bounded line queue refuses overflow", () => {
   const queue = new BoundedLineQueue(8);
   assert.equal(queue.enqueue("12345678"), "queued");
   assert.equal(queue.enqueue("x"), "overflow");
+});
+
+test("command envelopes validate every supported command", () => {
+  for (const type of SUPPORTED_COMMANDS) {
+    assert.equal(
+      isCommand({ type, requestId: "01J", sourceId: "source-1" }),
+      true,
+      type
+    );
+  }
+
+  assert.equal(
+    isCommand({
+      type: "launch-missiles",
+      requestId: "01J",
+      sourceId: "source-1"
+    }),
+    false,
+    "Unsupported command types must not pass the host."
+  );
+  assert.equal(isCommand({ type: "close-tabs", sourceId: "source-1" }), false);
+  assert.equal(isCommand({ type: "close-tabs", requestId: "01J" }), false);
+  assert.equal(isCommand("close-tabs"), false);
+});
+
+test("snapshot validation covers the phase 1 additions", () => {
+  const group = {
+    id: 4,
+    windowId: 1,
+    title: "Work",
+    color: "blue",
+    collapsed: false
+  };
+  assert.equal(isTabGroup(group), true);
+  assert.equal(isTabGroup({ ...group, collapsed: "yes" }), false);
+  assert.equal(isTabGroup({ ...group, color: 4 }), false);
+
+  const snapshot = {
+    type: "tabs-snapshot",
+    sourceId: "source-1",
+    profileId: "profile-1",
+    revision: 1,
+    generatedAt: 1,
+    activeTabId: 2,
+    groups: [group],
+    tabs: [
+      {
+        id: 2,
+        windowId: 1,
+        index: 0,
+        active: true,
+        pinned: false,
+        groupId: null,
+        muted: false,
+        audible: true,
+        discarded: false,
+        title: "Tab",
+        url: "https://tab.example",
+        lastAccessed: 1
+      }
+    ]
+  };
+  assert.equal(isTabsSnapshot(snapshot), true);
+  assert.equal(
+    isTabsSnapshot({ ...snapshot, groups: [{ ...group, id: "4" }] }),
+    false
+  );
+  assert.equal(
+    isTabsSnapshot({ ...snapshot, tabs: [{ ...snapshot.tabs[0], groupId: "4" }] }),
+    false
+  );
+  assert.equal(
+    isTabsSnapshot({ ...snapshot, tabs: [{ ...snapshot.tabs[0], muted: "no" }] }),
+    false
+  );
+
+  // A phase 0 snapshot without the optional additions still validates.
+  const legacy = {
+    ...snapshot,
+    groups: undefined,
+    tabs: [
+      {
+        id: 2,
+        windowId: 1,
+        index: 0,
+        active: true,
+        pinned: false,
+        title: "Tab",
+        url: "https://tab.example",
+        lastAccessed: 1
+      }
+    ]
+  };
+  assert.equal(isTabsSnapshot(legacy), true);
 });

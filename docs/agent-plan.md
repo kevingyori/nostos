@@ -1,8 +1,9 @@
 # Agentic tab management plan
 
-Status: agreed. Phases 0-2 are implemented; see `protocol.md` for the
-negotiated wire contract. Phases 3-4 remain. All decisions are settled; this
-file is the reference for the work.
+Status: agreed. Phases 0-2 and 4 are implemented; see `protocol.md` for the
+negotiated wire contract. Phase 3 (`nostos serve` and the MCP server) is
+deferred: the one-shot CLI is fast enough for current use. All decisions are
+settled; this file is the reference for the work.
 
 ## Goal
 
@@ -259,6 +260,10 @@ Semantics:
   report per-item outcomes. Never claim atomicity and never roll back.
 
 ## Phase 3 - agent speed
+
+Deferred on 2026-09-11: measured one-shot latency is already low enough and
+nothing yet needs a long-lived session, so `nostos serve` and the MCP server
+wait until there is a concrete consumer.
 
 - `nostos serve`: one long-lived process speaking JSONL on stdin/stdout, the
   same commands multiplexed by `requestId`, optional snapshot streaming.

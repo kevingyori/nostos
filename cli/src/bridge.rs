@@ -54,7 +54,8 @@ impl Bridge {
                         )));
                     }
                     if Instant::now() >= deadline {
-                        return Err(CliError::new(
+                        return Err(CliError::coded(
+                            "app-not-running",
                             "Nostos is not running. Open the Nostos app and try again.",
                         ));
                     }
@@ -348,7 +349,8 @@ fn line_too_long(bytes: usize) -> String {
 }
 
 fn chrome_not_connected() -> CliError {
-    CliError::new(
+    CliError::coded(
+        "source-disconnected",
         "Chrome is not connected. Open Chrome with the Nostos extension, then try again.",
     )
 }
@@ -358,5 +360,8 @@ fn app_disconnected() -> CliError {
 }
 
 fn outcome_unknown(reason: &str) -> CliError {
-    CliError::new(format!("{reason}; outcome unknown. Do not retry."))
+    CliError::coded(
+        "outcome-unknown",
+        format!("{reason}; outcome unknown. Do not retry."),
+    )
 }

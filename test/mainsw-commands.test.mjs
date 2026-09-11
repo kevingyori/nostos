@@ -546,6 +546,17 @@ test("create-group makes one group per window and rejects pinned tabs", async ()
   });
   assert.equal(badColor.ok, false);
   assert.equal(badColor.error.code, "invalid-message");
+
+  const badPolicy = await sendCommand(harness, {
+    type: "create-group",
+    requestId: "req-group-4",
+    sourceId,
+    tabIds: [2],
+    title: "Bad",
+    windowPolicy: "per-tab"
+  });
+  assert.equal(badPolicy.ok, false);
+  assert.equal(badPolicy.error.code, "invalid-message");
 });
 
 test("add-to-group and update-group enforce window preconditions", async () => {
@@ -730,4 +741,48 @@ test("ungroup-tabs and update-tabs report changed per tab", async () => {
   });
   assert.equal(emptyChanges.ok, false);
   assert.equal(emptyChanges.error.code, "invalid-message");
+});
+
+test("stale windows, missing groups, and missing tabs have clear codes", async () => {
+  const harness = createHarness({
+    windows: [1],
+    tabs: [{ id: 1, windowId: 1, index: 0 }],
+    groups: []
+  });
+  const sourceId = await loadExtension(harness);
+
+  const stale = await sendCommand(harness, {
+    type: "move-tabs",
+    requestId: "req-stale-window",
+    sourceId,
+    tabIds: [1],
+    destination: { windowId: 2, index: 0 }
+  });
+  assert.equal(stale.ok, false);
+  assert.equal(stale.error.code, "stale-window");
+
+  const missingGroup = await sendCommand(harness, {
+    type: "add-to-group",
+    requestId: "req-missing-group",
+    sourceId,
+    groupId: 77,
+    expectedWindowId: 1,
+    tabIds: [1]
+  });
+  assert.equal(missingGroup.ok, false);
+  assert.equal(missingGroup.error.code, "group-not-found");
+
+  const missingTabs = await sendCommand(harness, {
+    type: "update-tabs",
+    requestId: "req-missing-tabs",
+    sourceId,
+    tabIds: [1, 999],
+    changes: { muted: true }
+  });
+  assert.equal(missingTabs.ok, false);
+  assert.equal(missingTabs.error.code, "partial-failure");
+  assert.equal(missingTabs.result.tabs[0].ok, true);
+  assert.equal(missingTabs.result.tabs[0].changed, true);
+  assert.equal(missingTabs.result.tabs[1].ok, false);
+  assert.equal(missingTabs.result.tabs[1].error.code, "tab-not-found");
 });

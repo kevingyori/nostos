@@ -273,6 +273,32 @@ Error codes:
 
 The CLI converts errors to `nostos: <message>` on stderr and a nonzero exit.
 
+### Client actions
+
+Each failure class has one documented action:
+
+- `source-disconnected`, `too-many-commands`: retryable. Re-read the snapshot
+  (it may now come from a new source) and retry.
+- `outcome-unknown`: the mutation may or may not have run. Never retry
+  automatically; re-read state (`nostos list`) and decide.
+- `tab-not-found`, `group-not-found`, `stale-window`: the id is stale. Tab,
+  window, and group ids are session-scoped. Re-read state and re-resolve
+  before retrying.
+- `precondition-failed`: the request is valid but unsafe in v1. Fix it:
+  ungroup before pinning, move whole groups, keep one window per group
+  command.
+- `partial-failure`: read `result.tabs` (or `result.groups`) per item.
+  Successful items are done; failed items may be retried individually.
+- `invalid-message`, `command-failed`: not retryable as-is. Fix the payload or
+  report the message.
+
+Client-side failures that never reach Chrome print a JSON error document
+(`{ "ok": false, "error": { "code", "message" } }`) on stdout with `--json`,
+and a `nostos: <message>` line on stderr otherwise: `ambiguous-match` (narrow
+the selector or pass an id), `tab-not-found` / `group-not-found` (refresh
+state), `invalid-message` (fix the arguments), `app-not-running` (open the
+app), and `source-disconnected` (open Chrome or reload the extension).
+
 `commands` lists what the producer supports. The app routes a command only
 when the source advertised it; otherwise the command fails with
 `invalid-message` before dispatch.
