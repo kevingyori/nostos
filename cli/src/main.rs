@@ -662,13 +662,42 @@ fn run_list(json: bool, mru: bool) -> Result<()> {
     let mut bridge = Bridge::connect(&socket_path()?, timeout)?;
     let snapshot = bridge.wait_for_snapshot(timeout)?;
     if json {
-        let output = serde_json::to_string_pretty(&snapshot.raw)
+        let raw = snapshot_with_positions(snapshot);
+        let output = serde_json::to_string_pretty(&raw)
             .map_err(|error| CliError::new(format!("Could not encode the snapshot: {error}")))?;
         write_stdout(&format!("{output}\n"))?;
     } else {
         print_tabs(snapshot, mru)?;
     }
     Ok(())
+}
+
+/// Adds the 1-based sidebar position to every tab. Positions are the numbers
+/// selectors accept; the array order stays as received (most recently used).
+fn snapshot_with_positions(snapshot: &ConnectedSnapshot) -> Value {
+    let mut raw = snapshot.raw.clone();
+    let mut ordered: Vec<&TabSummary> = snapshot.parsed.tabs.iter().collect();
+    ordered.sort_by_key(|tab| (tab.window_id, tab.index));
+    let positions: HashMap<i64, usize> = ordered
+        .iter()
+        .enumerate()
+        .map(|(position, tab)| (tab.id, position + 1))
+        .collect();
+
+    if let Some(tabs) = raw.get_mut("tabs").and_then(|tabs| tabs.as_array_mut()) {
+        for tab in tabs {
+            let Some(id) = tab.get("id").and_then(|id| id.as_i64()) else {
+                continue;
+            };
+            let Some(position) = positions.get(&id) else {
+                continue;
+            };
+            if let Some(object) = tab.as_object_mut() {
+                object.insert("position".to_string(), json!(position));
+            }
+        }
+    }
+    raw
 }
 
 fn run_switch(selector: &str, force_id: bool, mru: bool) -> Result<()> {

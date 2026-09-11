@@ -384,7 +384,34 @@ fn list_json_prints_the_whole_snapshot() {
     let (code, stdout, _) = cli.wait();
     assert_eq!(code, 0);
     let parsed: Value = serde_json::from_str(&stdout).unwrap();
-    assert_eq!(parsed, snapshot());
+    let mut without_positions = parsed.clone();
+    for tab in without_positions["tabs"].as_array_mut().unwrap() {
+        tab.as_object_mut().unwrap().remove("position");
+    }
+    assert_eq!(without_positions, snapshot());
+    assert_eq!(parsed["tabs"][0]["position"], 1);
+    assert_eq!(parsed["tabs"][1]["position"], 2);
+}
+
+#[test]
+fn list_json_positions_match_the_numbered_list() {
+    let socket = TempSocket::new();
+    let app = FakeApp::start(&socket.path);
+    let cli = start_cli(&["list", "--json"], &socket.path, &[]);
+    let mut client = app.accept();
+    client.expect_hello();
+    client.send(&ordered_snapshot());
+
+    let (code, stdout, _) = cli.wait();
+    assert_eq!(code, 0);
+    let parsed: Value = serde_json::from_str(&stdout).unwrap();
+    // Array order is received (MRU) order; positions are sidebar order.
+    assert_eq!(parsed["tabs"][0]["id"], 9);
+    assert_eq!(parsed["tabs"][0]["position"], 3);
+    assert_eq!(parsed["tabs"][1]["id"], 5);
+    assert_eq!(parsed["tabs"][1]["position"], 2);
+    assert_eq!(parsed["tabs"][2]["id"], 6);
+    assert_eq!(parsed["tabs"][2]["position"], 1);
 }
 
 #[test]

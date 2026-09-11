@@ -255,6 +255,9 @@ Machine-readable output:
 - `nostos list --json` prints the snapshot described under [Message
   interface](#message-interface): a flat `tabs` array with every field, plus
   the `groups` those tabs reference. `groupId` is `null` for ungrouped tabs.
+  Each tab carries a `position` field, its 1-based number in the default
+  `list` output and the number selectors accept; array order stays as
+  received (most recently used).
 - `nostos groups --json` prints
   `[{ "id", "windowId", "title", "color", "collapsed", "tabIds" }]`, ordered
   by window then id.
