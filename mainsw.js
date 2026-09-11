@@ -622,11 +622,34 @@ async function executeActivateTab(command) {
     };
   }
 
+  const startedAt = performance.now();
   try {
+    const getStartedAt = performance.now();
     const tab = await chrome.tabs.get(command.tabId);
+    const getMs = Math.round(performance.now() - getStartedAt);
+
+    const focusStartedAt = performance.now();
     await chrome.windows.update(tab.windowId, { focused: true });
+    const focusMs = Math.round(performance.now() - focusStartedAt);
+
+    const activateStartedAt = performance.now();
     await chrome.tabs.update(command.tabId, { active: true });
-    return { ok: true, result: {} };
+    const activateMs = Math.round(performance.now() - activateStartedAt);
+
+    return {
+      ok: true,
+      result: {
+        tabId: command.tabId,
+        windowId: tab.windowId,
+        discarded: tab.discarded === true,
+        timings: {
+          get: getMs,
+          focus: focusMs,
+          activate: activateMs,
+          total: Math.round(performance.now() - startedAt)
+        }
+      }
+    };
   } catch (error) {
     console.error(`Nostos could not activate tab ${command.tabId}.`, error);
     return { ok: false, error: chromeError(error) };

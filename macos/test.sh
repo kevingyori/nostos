@@ -10,6 +10,7 @@ swiftc \
     "$SCRIPT_DIR/Sources/Models.swift" \
     "$SCRIPT_DIR/Sources/PointerHoverGate.swift" \
     "$SCRIPT_DIR/Sources/PreviewImageStore.swift" \
+    "$SCRIPT_DIR/Sources/SwitchLog.swift" \
     "$SCRIPT_DIR/Sources/SwitcherLayout.swift" \
     "$SCRIPT_DIR/Sources/TabBridge.swift" \
     "$SCRIPT_DIR/Sources/KeyboardRouting.swift" \

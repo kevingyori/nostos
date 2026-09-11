@@ -392,14 +392,27 @@ test("service worker sends hello, MRU snapshots with identity, and command resul
   await waitFor(() => commandResults(sent).length > 0);
   assert.deepEqual(updatedWindows, [[1, { focused: true }]]);
   assert.deepEqual(updatedTabs, [[30, { active: true }]]);
-  assert.deepEqual(commandResults(sent).at(-1), {
-    type: "command-result",
-    requestId: "req-30",
-    command: "activate-tab",
-    sourceId: firstSnapshot.sourceId,
-    ok: true,
-    result: {}
-  });
+  const activationResult = commandResults(sent).at(-1);
+  assert.equal(activationResult.type, "command-result");
+  assert.equal(activationResult.requestId, "req-30");
+  assert.equal(activationResult.command, "activate-tab");
+  assert.equal(activationResult.sourceId, firstSnapshot.sourceId);
+  assert.equal(activationResult.ok, true);
+  assert.deepEqual(
+    {
+      tabId: activationResult.result.tabId,
+      windowId: activationResult.result.windowId,
+      discarded: activationResult.result.discarded
+    },
+    { tabId: 30, windowId: 1, discarded: false }
+  );
+  for (const phase of ["get", "focus", "activate", "total"]) {
+    assert.equal(
+      typeof activationResult.result.timings[phase],
+      "number",
+      `missing ${phase} timing`
+    );
+  }
 
   // Missing tabs produce structured tab-not-found errors.
   portMessage.emit({

@@ -40,6 +40,8 @@ final class TabBridge {
         let originDescriptor: Int32?
         let command: String
         let sourceId: String
+        let tabId: Int?
+        let startedAt: DispatchTime
     }
 
     private final class Client {
@@ -78,6 +80,7 @@ final class TabBridge {
     var onConnectionChanged: ((Bool) -> Void)?
 
     private let socketPath: String
+    private let switchLog: SwitchLog
     private let queue = DispatchQueue(label: "com.nostos.switcher.bridge")
     private let decoder = JSONDecoder()
     private let encoder = JSONEncoder()
@@ -95,9 +98,11 @@ final class TabBridge {
 
     init(
         socketPath: String = FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent(".nostos-switcher-swift.sock").path
+            .appendingPathComponent(".nostos-switcher-swift.sock").path,
+        switchLog: SwitchLog = .shared
     ) {
         self.socketPath = socketPath
+        self.switchLog = switchLog
     }
 
     func start() throws {
@@ -563,6 +568,7 @@ final class TabBridge {
             requestId: command.requestId,
             command: command.type,
             payload: payload,
+            tabId: nil,
             origin: client,
             originDescriptor: descriptor,
             sourceDescriptor: sourceDescriptor,
@@ -576,6 +582,15 @@ final class TabBridge {
               let sourceId = source.sourceId,
               (pendingBySource[sourceId] ?? 0)
                 < ProtocolVersion.maxInFlightCommands else {
+            switchLog.record([
+                "tabId": tabId,
+                "ok": false,
+                "command": "activate-tab",
+                "error": [
+                    "code": "source-disconnected",
+                    "message": "The switch was dropped because Chrome is not connected."
+                ]
+            ])
             return
         }
         let request = ActivateTab(
@@ -590,6 +605,7 @@ final class TabBridge {
             requestId: request.requestId,
             command: "activate-tab",
             payload: payload,
+            tabId: tabId,
             origin: nil,
             originDescriptor: nil,
             sourceDescriptor: sourceDescriptor,
@@ -601,6 +617,7 @@ final class TabBridge {
         requestId: String,
         command: String,
         payload: Data,
+        tabId: Int?,
         origin: Client?,
         originDescriptor: Int32?,
         sourceDescriptor: Int32,
@@ -609,7 +626,9 @@ final class TabBridge {
         pendingRequests[requestId] = PendingCommand(
             originDescriptor: originDescriptor,
             command: command,
-            sourceId: sourceId
+            sourceId: sourceId,
+            tabId: tabId,
+            startedAt: DispatchTime.now()
         )
         pendingBySource[sourceId, default: 0] += 1
         if origin != nil {
@@ -620,24 +639,28 @@ final class TabBridge {
     }
 
     private func completeCommand(_ result: CommandResult) {
-        guard let pending = takePending(result.requestId),
-              let originDescriptor = pending.originDescriptor,
-              let origin = clients[originDescriptor] else {
+        guard let pending = takePending(result.requestId) else {
             return
         }
-        origin.pendingCommandCount = max(0, origin.pendingCommandCount - 1)
-        send(
-            CommandResult(
-                requestId: result.requestId,
-                command: result.command,
-                sourceId: pending.sourceId,
-                ok: result.ok,
-                result: result.result,
-                error: result.error
-            ),
-            to: originDescriptor,
-            urgent: true
-        )
+        if let originDescriptor = pending.originDescriptor,
+           let origin = clients[originDescriptor] {
+            origin.pendingCommandCount = max(0, origin.pendingCommandCount - 1)
+            send(
+                CommandResult(
+                    requestId: result.requestId,
+                    command: result.command,
+                    sourceId: pending.sourceId,
+                    ok: result.ok,
+                    result: result.result,
+                    error: result.error
+                ),
+                to: originDescriptor,
+                urgent: true
+            )
+        }
+        if pending.originDescriptor == nil, pending.tabId != nil {
+            logSwitch(pending, result: result)
+        }
     }
 
     @discardableResult
@@ -649,6 +672,67 @@ final class TabBridge {
             pendingBySource[pending.sourceId] = max(0, count - 1)
         }
         return pending
+    }
+
+    /// Records one switcher-driven activation. `totalMs` is the app's view of
+    /// the round trip; the extension reports its own phase timings and whether
+    /// the target tab needed restoring.
+    private func logSwitch(_ pending: PendingCommand, result: CommandResult) {
+        var entry: [String: Any] = [
+            "command": pending.command,
+            "ok": result.ok,
+            "totalMs": milliseconds(since: pending.startedAt)
+        ]
+        if let tabId = pending.tabId {
+            entry["tabId"] = tabId
+        }
+        if case let .object(fields)? = result.result {
+            if case let .number(windowId)? = fields["windowId"] {
+                entry["windowId"] = Int(windowId)
+            }
+            if case let .bool(discarded)? = fields["discarded"] {
+                entry["discarded"] = discarded
+            }
+            if case let .object(timings)? = fields["timings"] {
+                var phases: [String: Any] = [:]
+                for (name, value) in timings {
+                    if case let .number(ms) = value {
+                        phases[name] = (ms * 10).rounded() / 10
+                    }
+                }
+                entry["extensionPhases"] = phases
+            }
+        }
+        if let error = result.error {
+            entry["error"] = [
+                "code": error.code,
+                "message": error.message
+            ]
+        }
+        switchLog.record(entry)
+    }
+
+    /// A switcher activation that was dispatched and never answered.
+    private func logSwitchDisconnect(_ pending: PendingCommand) {
+        guard let tabId = pending.tabId else {
+            return
+        }
+        switchLog.record([
+            "tabId": tabId,
+            "command": pending.command,
+            "ok": false,
+            "totalMs": milliseconds(since: pending.startedAt),
+            "error": [
+                "code": "outcome-unknown",
+                "message": "The tab source disconnected before the switch answered."
+            ]
+        ])
+    }
+
+    private func milliseconds(since start: DispatchTime) -> Double {
+        let nanos = DispatchTime.now().uptimeNanoseconds
+            - start.uptimeNanoseconds
+        return (Double(nanos) / 1_000_000 * 10).rounded() / 10
     }
 
     private func reply(
@@ -696,6 +780,7 @@ final class TabBridge {
             guard let originDescriptor = pending.originDescriptor,
                   let origin = clients[originDescriptor] else {
                 pendingRequests.removeValue(forKey: requestId)
+                logSwitchDisconnect(pending)
                 continue
             }
             origin.pendingCommandCount = max(0, origin.pendingCommandCount - 1)

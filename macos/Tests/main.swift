@@ -1122,6 +1122,157 @@ private func testBridgeReportsUnknownOutcomes() throws {
     )
 }
 
+private func testSwitchLogWritesAndRotates() throws {
+    let directory = FileManager.default.temporaryDirectory
+        .appendingPathComponent("nostos-switch-log-\(UUID().uuidString)")
+    defer {
+        try? FileManager.default.removeItem(at: directory)
+    }
+
+    let log = SwitchLog(directoryURL: directory, maxBytes: 4_096)
+    log.record(["tabId": 1, "ok": true, "totalMs": 42.5])
+    log.record([
+        "tabId": 2,
+        "ok": false,
+        "totalMs": 310.2,
+        "extensionPhases": ["get": 3.0, "activate": 280.1]
+    ])
+
+    let contents = try String(contentsOf: log.logFileURL, encoding: .utf8)
+    let lines = contents.split(separator: "\n").map(String.init)
+    try expect(
+        lines.count == 2,
+        "Switch log must append one JSON line per entry."
+    )
+    let first = try JSONSerialization.jsonObject(
+        with: Data(lines[0].utf8)
+    ) as? [String: Any]
+    try expect(
+        first?["tabId"] as? Int == 1
+            && first?["ok"] as? Bool == true
+            && first?["time"] is String,
+        "Switch log entries must carry tab, result, and time."
+    )
+    let second = try JSONSerialization.jsonObject(
+        with: Data(lines[1].utf8)
+    ) as? [String: Any]
+    try expect(
+        second?["extensionPhases"] != nil,
+        "Switch log entries must keep nested timings."
+    )
+
+    let rotating = SwitchLog(directoryURL: directory, maxBytes: 180)
+    for index in 0..<20 {
+        rotating.record(["tabId": index, "ok": true, "totalMs": 10.0])
+    }
+    let rotated = directory.appendingPathComponent("switcher.log.1")
+    try expect(
+        FileManager.default.fileExists(atPath: rotated.path),
+        "A full switch log must rotate to switcher.log.1."
+    )
+    let size = try FileManager.default
+        .attributesOfItem(atPath: rotating.logFileURL.path)[.size] as? Int ?? 0
+    try expect(
+        size <= 180,
+        "The current switch log must stay under its cap."
+    )
+}
+
+private func testBridgeLogsSwitcherActivations() throws {
+    let socketPath = "/tmp/nostos-swift-switchlog-\(getpid()).sock"
+    defer {
+        try? FileManager.default.removeItem(atPath: socketPath)
+    }
+    let directory = FileManager.default.temporaryDirectory
+        .appendingPathComponent("nostos-bridge-switch-log-\(UUID().uuidString)")
+    defer {
+        try? FileManager.default.removeItem(at: directory)
+    }
+
+    let log = SwitchLog(directoryURL: directory)
+    let bridge = TabBridge(socketPath: socketPath, switchLog: log)
+    var receivedSnapshot: TabsSnapshot?
+    bridge.onSnapshot = { receivedSnapshot = $0 }
+    try bridge.start()
+    defer { bridge.stop() }
+
+    let host = try connectClient(to: socketPath)
+    defer { Darwin.close(host) }
+    try sendMessage(producerHello(sourceId: "source-1"), to: host)
+    _ = try readMessage(HelloResultMessage.self, from: host)
+    try sendMessage(
+        TabsSnapshot(
+            type: "tabs-snapshot",
+            sourceId: "source-1",
+            profileId: "profile-1",
+            revision: 1,
+            generatedAt: 1,
+            activeTabId: 1,
+            tabs: [tab(id: 1, active: true), tab(id: 2)]
+        ),
+        to: host
+    )
+    _ = try waitForSnapshot(receivedSnapshot)
+
+    bridge.activate(tabId: 2)
+    guard let forwarded = try readMessage(ActivateTab.self, from: host) else {
+        throw TestFailure(
+            description: "Bridge must dispatch the switcher activation."
+        )
+    }
+    try sendMessage(
+        CommandResult(
+            requestId: forwarded.requestId,
+            command: "activate-tab",
+            sourceId: "source-1",
+            ok: true,
+            result: .object([
+                "tabId": .number(2),
+                "windowId": .number(1),
+                "discarded": .bool(true),
+                "timings": .object([
+                    "get": .number(3),
+                    "focus": .number(4),
+                    "activate": .number(250),
+                    "total": .number(257)
+                ])
+            ])
+        ),
+        to: host
+    )
+
+    let logURL = log.logFileURL
+    let deadline = Date().addingTimeInterval(1)
+    while !FileManager.default.fileExists(atPath: logURL.path)
+        && Date() < deadline {
+        RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+    }
+    let contents = try String(contentsOf: logURL, encoding: .utf8)
+    guard let line = contents.split(separator: "\n").first else {
+        throw TestFailure(
+            description: "Bridge must log switcher activations."
+        )
+    }
+    let entry = try JSONSerialization.jsonObject(
+        with: Data(line.utf8)
+    ) as? [String: Any]
+    try expect(
+        entry?["tabId"] as? Int == 2
+            && entry?["ok"] as? Bool == true
+            && entry?["discarded"] as? Bool == true,
+        "The switch log must record the tab and restore state."
+    )
+    let phases = entry?["extensionPhases"] as? [String: Any]
+    try expect(
+        phases?["activate"] as? Double == 250,
+        "The switch log must keep extension phase timings."
+    )
+    try expect(
+        (entry?["totalMs"] as? Double ?? 0) > 0,
+        "The switch log must record the app round trip."
+    )
+}
+
 private func testBridgeRoundTrip() throws {
     let socketPath = "/tmp/nostos-swift-test-\(getpid()).sock"
     defer {
@@ -1402,6 +1553,8 @@ do {
     try testOpenSwitcherKeepsRenderedTabsStable()
     try testPreviewFieldsDecode()
     try testGroupFieldsDecodeAndReencode()
+    try testSwitchLogWritesAndRotates()
+    try testBridgeLogsSwitcherActivations()
     try testPreviewStoreRetainsImageUntilReplacement()
     try testFaviconStoreMatchesCurrentPage()
     try testBridgeRoundTrip()

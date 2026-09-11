@@ -178,6 +178,22 @@ bun run install-host -- <extension-id>
 
 Reload the extension once after registering a development host.
 
+### Switch timing log
+
+Every Control+Tab activation appends one JSON line to
+`~/Library/Logs/Nostos/switcher.log`. Each entry has the app round trip
+(`totalMs`), the extension's Chrome API phases
+(`extensionPhases.get`/`focus`/`activate`), and whether the target tab
+needed restoring (`discarded`). The file rotates to `switcher.log.1` at
+1MiB. CLI commands are not logged.
+
+```sh
+# The slow switches, worst first.
+jq -s 'sort_by(-.totalMs) | .[:10]' ~/Library/Logs/Nostos/switcher.log
+# Only the spikes.
+jq -c 'select(.totalMs > 250)' ~/Library/Logs/Nostos/switcher.log
+```
+
 ### CLI
 
 Nostos ships a `nostos` command line client, the Rust crate under `cli/`. It
