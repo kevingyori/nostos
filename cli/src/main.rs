@@ -56,7 +56,9 @@ Selectors:
 Options:
   --mru                Use most-recently-used order instead of sidebar order
   --json               Print the command result as JSON
-  --id                 Treat the selector as a tab id
+  --id                 Treat every selector as a tab id. Always use --id
+                       when passing ids read from "list --json", since a
+                       number that is a valid list number selects by position
   --window <id>        Destination window for "move"
   --index <n>          Destination index for "move"
   --color <color>      Group color: grey, blue, red, yellow, green, pink,
@@ -142,27 +144,32 @@ enum Command {
     },
     Close {
         selectors: Vec<String>,
+        force_id: bool,
         json: bool,
     },
     Move {
         selectors: Vec<String>,
         window: Option<i64>,
         index: Option<i64>,
+        force_id: bool,
         json: bool,
     },
     Group {
         title: String,
         selectors: Vec<String>,
         color: Option<String>,
+        force_id: bool,
         json: bool,
     },
     GroupAdd {
         group: String,
         selectors: Vec<String>,
+        force_id: bool,
         json: bool,
     },
     Ungroup {
         selectors: Vec<String>,
+        force_id: bool,
         json: bool,
     },
     UpdateGroup {
@@ -175,6 +182,7 @@ enum Command {
     UpdateTabs {
         selectors: Vec<String>,
         change: TabChange,
+        force_id: bool,
         json: bool,
     },
     Groups {
@@ -243,25 +251,36 @@ fn run(args: &[String]) -> Result<()> {
             force_id,
             mru,
         } => run_switch(&selector, force_id, mru),
-        Command::Close { selectors, json } => run_close(&selectors, json),
+        Command::Close {
+            selectors,
+            force_id,
+            json,
+        } => run_close(&selectors, force_id, json),
         Command::Move {
             selectors,
             window,
             index,
+            force_id,
             json,
-        } => run_move(&selectors, window, index, json),
+        } => run_move(&selectors, window, index, force_id, json),
         Command::Group {
             title,
             selectors,
             color,
+            force_id,
             json,
-        } => run_group(&title, &selectors, color.as_deref(), json),
+        } => run_group(&title, &selectors, color.as_deref(), force_id, json),
         Command::GroupAdd {
             group,
             selectors,
+            force_id,
             json,
-        } => run_group_add(&group, &selectors, json),
-        Command::Ungroup { selectors, json } => run_ungroup(&selectors, json),
+        } => run_group_add(&group, &selectors, force_id, json),
+        Command::Ungroup {
+            selectors,
+            force_id,
+            json,
+        } => run_ungroup(&selectors, force_id, json),
         Command::UpdateGroup {
             group,
             title,
@@ -272,8 +291,9 @@ fn run(args: &[String]) -> Result<()> {
         Command::UpdateTabs {
             selectors,
             change,
+            force_id,
             json,
-        } => run_update_tabs(&selectors, change, json),
+        } => run_update_tabs(&selectors, change, force_id, json),
         Command::Groups { json } => run_groups(json),
     }
 }
@@ -298,31 +318,51 @@ fn parse_args(args: &[String]) -> Result<Command> {
     let parsed = match first.as_str() {
         "list" => parse_list(rest),
         "switch" => parse_switch(rest),
-        "close" => parse_tab_command("close", rest, |selectors, json| {
-            Command::Close { selectors, json }
+        "close" => parse_tab_command("close", rest, |selectors, force_id, json| {
+            Command::Close {
+                selectors,
+                force_id,
+                json,
+            }
         }),
-        "ungroup" => parse_tab_command("ungroup", rest, |selectors, json| {
-            Command::Ungroup { selectors, json }
+        "ungroup" => parse_tab_command("ungroup", rest, |selectors, force_id, json| {
+            Command::Ungroup {
+                selectors,
+                force_id,
+                json,
+            }
         }),
-        "pin" => parse_tab_command("pin", rest, |selectors, json| Command::UpdateTabs {
-            selectors,
-            change: TabChange::Pin,
-            json,
+        "pin" => parse_tab_command("pin", rest, |selectors, force_id, json| {
+            Command::UpdateTabs {
+                selectors,
+                change: TabChange::Pin,
+                force_id,
+                json,
+            }
         }),
-        "unpin" => parse_tab_command("unpin", rest, |selectors, json| Command::UpdateTabs {
-            selectors,
-            change: TabChange::Unpin,
-            json,
+        "unpin" => parse_tab_command("unpin", rest, |selectors, force_id, json| {
+            Command::UpdateTabs {
+                selectors,
+                change: TabChange::Unpin,
+                force_id,
+                json,
+            }
         }),
-        "mute" => parse_tab_command("mute", rest, |selectors, json| Command::UpdateTabs {
-            selectors,
-            change: TabChange::Mute,
-            json,
+        "mute" => parse_tab_command("mute", rest, |selectors, force_id, json| {
+            Command::UpdateTabs {
+                selectors,
+                change: TabChange::Mute,
+                force_id,
+                json,
+            }
         }),
-        "unmute" => parse_tab_command("unmute", rest, |selectors, json| Command::UpdateTabs {
-            selectors,
-            change: TabChange::Unmute,
-            json,
+        "unmute" => parse_tab_command("unmute", rest, |selectors, force_id, json| {
+            Command::UpdateTabs {
+                selectors,
+                change: TabChange::Unmute,
+                force_id,
+                json,
+            }
         }),
         "move" => parse_move(rest),
         "group" => parse_group(rest),
@@ -384,13 +424,15 @@ fn parse_switch(args: &[String]) -> Result<Command> {
 fn parse_tab_command(
     name: &str,
     args: &[String],
-    make: impl FnOnce(Vec<String>, bool) -> Command,
+    make: impl FnOnce(Vec<String>, bool, bool) -> Command,
 ) -> Result<Command> {
     let mut json = false;
+    let mut force_id = false;
     let mut selectors: Vec<String> = Vec::new();
     for arg in args {
         match arg.as_str() {
             "--json" => json = true,
+            "--id" => force_id = true,
             _ if arg.starts_with('-') => {
                 return Err(CliError::new(format!(
                     "Unknown option for \"{name}\": {arg}"
@@ -404,11 +446,12 @@ fn parse_tab_command(
             "\"{name}\" needs at least one tab selector."
         )));
     }
-    Ok(make(selectors, json))
+    Ok(make(selectors, force_id, json))
 }
 
 fn parse_move(args: &[String]) -> Result<Command> {
     let mut json = false;
+    let mut force_id = false;
     let mut window = None;
     let mut index = None;
     let mut selectors: Vec<String> = Vec::new();
@@ -416,6 +459,7 @@ fn parse_move(args: &[String]) -> Result<Command> {
     while position < args.len() {
         match args[position].as_str() {
             "--json" => json = true,
+            "--id" => force_id = true,
             "--window" => {
                 let value = flag_value(args, &mut position, "--window")?;
                 window = Some(parse_number(&value, "--window")?);
@@ -453,6 +497,7 @@ fn parse_move(args: &[String]) -> Result<Command> {
         selectors,
         window,
         index,
+        force_id,
         json,
     })
 }
@@ -460,6 +505,7 @@ fn parse_move(args: &[String]) -> Result<Command> {
 fn parse_group(args: &[String]) -> Result<Command> {
     let mut json = false;
     let mut add = false;
+    let mut force_id = false;
     let mut color = None;
     let mut positionals: Vec<String> = Vec::new();
     let mut position = 0;
@@ -467,6 +513,7 @@ fn parse_group(args: &[String]) -> Result<Command> {
         match args[position].as_str() {
             "--json" => json = true,
             "--add" => add = true,
+            "--id" => force_id = true,
             "--color" => {
                 let value = flag_value(args, &mut position, "--color")?;
                 validate_color(&value)?;
@@ -497,6 +544,7 @@ fn parse_group(args: &[String]) -> Result<Command> {
         return Ok(Command::GroupAdd {
             group,
             selectors: positionals,
+            force_id,
             json,
         });
     }
@@ -511,6 +559,7 @@ fn parse_group(args: &[String]) -> Result<Command> {
         title,
         selectors: positionals,
         color,
+        force_id,
         json,
     })
 }
@@ -646,13 +695,17 @@ fn run_switch(selector: &str, force_id: bool, mru: bool) -> Result<()> {
 
 /// Connects, waits for a snapshot, and resolves every selector against
 /// sidebar order, the default output of `nostos list`. Repeated selectors for
-/// the same tab collapse into one.
-fn connect_and_resolve(selectors: &[String]) -> Result<(Bridge, Vec<SelectedTab>, Duration)> {
+/// the same tab collapse into one. `force_id` treats every selector as a tab
+/// id, the only unambiguous form when tab ids can coincide with list numbers.
+fn connect_and_resolve(
+    selectors: &[String],
+    force_id: bool,
+) -> Result<(Bridge, Vec<SelectedTab>, Duration)> {
     let timeout = command_timeout();
     let mut bridge = Bridge::connect(&socket_path()?, timeout)?;
     let selected = {
         let snapshot = bridge.wait_for_snapshot(timeout)?;
-        resolve_selectors(snapshot, selectors)?
+        resolve_selectors(snapshot, selectors, force_id)?
     };
     Ok((bridge, selected, timeout))
 }
@@ -660,10 +713,11 @@ fn connect_and_resolve(selectors: &[String]) -> Result<(Bridge, Vec<SelectedTab>
 fn resolve_selectors(
     snapshot: &ConnectedSnapshot,
     selectors: &[String],
+    force_id: bool,
 ) -> Result<Vec<SelectedTab>> {
     let mut selected: Vec<SelectedTab> = Vec::new();
     for selector in selectors {
-        let tab = resolve_tab(snapshot, selector, false, false)?;
+        let tab = resolve_tab(snapshot, selector, force_id, false)?;
         if !selected.iter().any(|existing| existing.id == tab.id) {
             selected.push(SelectedTab {
                 id: tab.id,
@@ -678,8 +732,8 @@ fn selected_ids(selected: &[SelectedTab]) -> Vec<i64> {
     selected.iter().map(|tab| tab.id).collect()
 }
 
-fn run_close(selectors: &[String], json: bool) -> Result<()> {
-    let (mut bridge, selected, timeout) = connect_and_resolve(selectors)?;
+fn run_close(selectors: &[String], force_id: bool, json: bool) -> Result<()> {
+    let (mut bridge, selected, timeout) = connect_and_resolve(selectors, force_id)?;
     let outcome = bridge.run_command(
         "close-tabs",
         json!({ "tabIds": selected_ids(&selected) }),
@@ -689,8 +743,8 @@ fn run_close(selectors: &[String], json: bool) -> Result<()> {
     finish_command(&outcome, json)
 }
 
-fn run_ungroup(selectors: &[String], json: bool) -> Result<()> {
-    let (mut bridge, selected, timeout) = connect_and_resolve(selectors)?;
+fn run_ungroup(selectors: &[String], force_id: bool, json: bool) -> Result<()> {
+    let (mut bridge, selected, timeout) = connect_and_resolve(selectors, force_id)?;
     let outcome = bridge.run_command(
         "ungroup-tabs",
         json!({ "tabIds": selected_ids(&selected) }),
@@ -704,9 +758,10 @@ fn run_move(
     selectors: &[String],
     window: Option<i64>,
     index: Option<i64>,
+    force_id: bool,
     json: bool,
 ) -> Result<()> {
-    let (mut bridge, selected, timeout) = connect_and_resolve(selectors)?;
+    let (mut bridge, selected, timeout) = connect_and_resolve(selectors, force_id)?;
     let mut destination = serde_json::Map::new();
     if let Some(window) = window {
         destination.insert("windowId".to_string(), json!(window));
@@ -730,9 +785,10 @@ fn run_group(
     title: &str,
     selectors: &[String],
     color: Option<&str>,
+    force_id: bool,
     json: bool,
 ) -> Result<()> {
-    let (mut bridge, selected, timeout) = connect_and_resolve(selectors)?;
+    let (mut bridge, selected, timeout) = connect_and_resolve(selectors, force_id)?;
     let mut fields = json!({
         "tabIds": selected_ids(&selected),
         "title": title,
@@ -752,12 +808,17 @@ fn run_group(
     finish_command(&outcome, json)
 }
 
-fn run_group_add(group: &str, selectors: &[String], json: bool) -> Result<()> {
+fn run_group_add(
+    group: &str,
+    selectors: &[String],
+    force_id: bool,
+    json: bool,
+) -> Result<()> {
     let timeout = command_timeout();
     let mut bridge = Bridge::connect(&socket_path()?, timeout)?;
     let (selected, resolved) = {
         let snapshot = bridge.wait_for_snapshot(timeout)?;
-        let selected = resolve_selectors(snapshot, selectors)?;
+        let selected = resolve_selectors(snapshot, selectors, force_id)?;
         let window_id = selected.first().map(|tab| tab.window_id);
         let resolved = resolve_group(snapshot, group, window_id)?;
         (selected, resolved)
@@ -834,8 +895,13 @@ fn run_update_group(
     finish_command(&outcome, json)
 }
 
-fn run_update_tabs(selectors: &[String], change: TabChange, json: bool) -> Result<()> {
-    let (mut bridge, selected, timeout) = connect_and_resolve(selectors)?;
+fn run_update_tabs(
+    selectors: &[String],
+    change: TabChange,
+    force_id: bool,
+    json: bool,
+) -> Result<()> {
+    let (mut bridge, selected, timeout) = connect_and_resolve(selectors, force_id)?;
     let (field, value, verb) = match change {
         TabChange::Pin => ("pinned", true, "Pinned"),
         TabChange::Unpin => ("pinned", false, "Unpinned"),

@@ -775,6 +775,51 @@ fn ambiguous_group_snapshot() -> Value {
     snapshot
 }
 
+/// Tab ids that are also valid list numbers, with ids and positions disagreeing:
+/// sidebar order is [2, 1, 3], so position 1 is tab id 2.
+fn colliding_snapshot() -> Value {
+    json!({
+        "type": "tabs-snapshot",
+        "sourceId": "source-1",
+        "profileId": "profile-1",
+        "revision": 1,
+        "generatedAt": 1,
+        "activeTabId": 2,
+        "tabs": [
+            {
+                "id": 2,
+                "windowId": 1,
+                "index": 0,
+                "active": true,
+                "pinned": false,
+                "title": "Two",
+                "url": "https://two.example",
+                "lastAccessed": 30
+            },
+            {
+                "id": 1,
+                "windowId": 1,
+                "index": 1,
+                "active": false,
+                "pinned": false,
+                "title": "One",
+                "url": "https://one.example",
+                "lastAccessed": 20
+            },
+            {
+                "id": 3,
+                "windowId": 1,
+                "index": 2,
+                "active": false,
+                "pinned": false,
+                "title": "Three",
+                "url": "https://three.example",
+                "lastAccessed": 10
+            }
+        ]
+    })
+}
+
 #[test]
 fn close_resolves_selectors_and_deduplicates() {
     let socket = TempSocket::new();
@@ -1272,4 +1317,110 @@ fn json_reports_an_unreachable_app_with_a_code() {
     let parsed: Value = serde_json::from_str(&stdout).unwrap();
     assert_eq!(parsed["ok"], false);
     assert_eq!(parsed["error"]["code"], "app-not-running");
+}
+
+#[test]
+fn id_forces_bulk_selectors_to_tab_ids() {
+    // Without --id, "1" is the first list position, which is tab id 2.
+    let socket = TempSocket::new();
+    let app = FakeApp::start(&socket.path);
+    let cli = start_cli(&["pin", "1"], &socket.path, &[]);
+    let mut client = app.accept();
+    client.expect_hello();
+    client.send(&colliding_snapshot());
+
+    let request = client.expect_command("update-tabs");
+    assert_eq!(
+        request["tabIds"],
+        json!([2]),
+        "A valid list number must select by position."
+    );
+    client.complete_command(
+        &request,
+        json!({ "tabs": [{ "tabId": 2, "ok": true, "changed": true }] }),
+    );
+    let (code, _, _) = cli.wait();
+    assert_eq!(code, 0);
+
+    // With --id the same selector targets the tab whose id is 1.
+    let socket = TempSocket::new();
+    let app = FakeApp::start(&socket.path);
+    let cli = start_cli(&["pin", "1", "--id"], &socket.path, &[]);
+    let mut client = app.accept();
+    client.expect_hello();
+    client.send(&colliding_snapshot());
+
+    let request = client.expect_command("update-tabs");
+    assert_eq!(
+        request["tabIds"],
+        json!([1]),
+        "--id must select by tab id, not position."
+    );
+    client.complete_command(
+        &request,
+        json!({ "tabs": [{ "tabId": 1, "ok": true, "changed": true }] }),
+    );
+    let (code, stdout, _) = cli.wait();
+    assert_eq!(code, 0);
+    assert_eq!(stdout, "Pinned 1 tab.\n");
+}
+
+#[test]
+fn id_applies_to_move_and_group_selectors() {
+    let socket = TempSocket::new();
+    let app = FakeApp::start(&socket.path);
+    let cli = start_cli(&["move", "1", "--id", "--index", "0"], &socket.path, &[]);
+    let mut client = app.accept();
+    client.expect_hello();
+    client.send(&colliding_snapshot());
+
+    let request = client.expect_command("move-tabs");
+    assert_eq!(request["tabIds"], json!([1]));
+    assert_eq!(request["destination"], json!({ "index": 0 }));
+    client.complete_command(
+        &request,
+        json!({
+            "tabs": [{
+                "tabId": 1,
+                "ok": true,
+                "observed": {
+                    "windowId": 1,
+                    "index": 0,
+                    "groupId": null,
+                    "pinned": false
+                }
+            }]
+        }),
+    );
+    let (code, stdout, _) = cli.wait();
+    assert_eq!(code, 0);
+    assert_eq!(stdout, "Moved 1 tab.\n");
+
+    let socket = TempSocket::new();
+    let app = FakeApp::start(&socket.path);
+    let cli = start_cli(
+        &["group", "Work", "2", "3", "--id"],
+        &socket.path,
+        &[],
+    );
+    let mut client = app.accept();
+    client.expect_hello();
+    client.send(&colliding_snapshot());
+
+    let request = client.expect_command("create-group");
+    assert_eq!(request["tabIds"], json!([2, 3]));
+    client.complete_command(
+        &request,
+        json!({
+            "groups": [{
+                "groupId": 9,
+                "windowId": 1,
+                "tabIds": [2, 3],
+                "ok": true
+            }]
+        }),
+    );
+    let (code, stdout, _) = cli.wait();
+    assert_eq!(code, 0);
+    assert_eq!(stdout, "Created 1 group.\n");
 }
