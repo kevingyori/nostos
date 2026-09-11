@@ -104,6 +104,27 @@ export interface ActivateTab {
   tabId: number;
 }
 
+export const SUPPORTED_COMMANDS = [
+  "activate-tab",
+  "close-tabs",
+  "create-group",
+  "add-to-group",
+  "move-tabs",
+  "ungroup-tabs",
+  "update-group",
+  "update-tabs"
+] as const;
+
+export type CommandType = (typeof SUPPORTED_COMMANDS)[number];
+
+/// The routing envelope every phase 2 command shares. Command-specific
+/// fields are opaque to the host and forwarded unchanged.
+export interface CommandMessage {
+  type: CommandType;
+  requestId: string;
+  sourceId: string;
+}
+
 export interface CommandResult {
   type: "command-result";
   requestId: string;
@@ -416,11 +437,11 @@ export function isTabsSnapshot(message: unknown): message is TabsSnapshot {
   );
 }
 
-export function isActivateTab(message: unknown): message is ActivateTab {
+export function isCommand(message: unknown): message is CommandMessage {
   return (
     isRecord(message) &&
-    message.type === "activate-tab" &&
-    Number.isInteger(message.tabId) &&
+    typeof message.type === "string" &&
+    (SUPPORTED_COMMANDS as readonly string[]).includes(message.type) &&
     typeof message.requestId === "string" &&
     typeof message.sourceId === "string"
   );

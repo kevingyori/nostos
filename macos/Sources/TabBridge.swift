@@ -38,10 +38,8 @@ final class TabBridge {
 
     private struct PendingCommand {
         let originDescriptor: Int32?
-        let originRequestId: String?
         let command: String
         let sourceId: String
-        let tabId: Int
     }
 
     private final class Client {
@@ -56,6 +54,7 @@ final class TabBridge {
         var isProducer = false
         var receive = Set<String>()
         var sourceId: String?
+        var commands = Set<String>()
         var revision = 0
         var pendingCommandCount = 0
         var closeAfterFlush = false
@@ -313,8 +312,8 @@ final class TabBridge {
                 handlePreview(descriptor, preview)
             case let .favicon(favicon):
                 handleFavicon(descriptor, favicon)
-            case let .activateTab(request):
-                handleActivateTab(descriptor, request)
+            case let .command(command):
+                handleCommand(descriptor, command, payload: Data(line))
             case let .commandResult(result):
                 completeCommand(result)
             case .helloResult, .ignored:
@@ -367,6 +366,7 @@ final class TabBridge {
             }
             client.isProducer = true
             client.sourceId = source.sourceId
+            client.commands = Set(hello.commands ?? [])
             lastRevisions[source.sourceId] = 0
         } else {
             client.isConsumer = true
@@ -453,20 +453,23 @@ final class TabBridge {
         sourceClientDescriptor == nil || sourceClientDescriptor == descriptor
     }
 
-    private func handleActivateTab(
+    private func handleCommand(
         _ descriptor: Int32,
-        _ request: ActivateTab
+        _ command: CommandMessage,
+        payload: Data
     ) {
         guard let client = clients[descriptor], client.isConsumer else {
             return
         }
 
-        if pendingRequests[request.requestId] != nil {
+        if pendingRequests[command.requestId] != nil {
             reply(
                 to: descriptor,
-                request: request,
+                requestId: command.requestId,
+                command: command.type,
+                sourceId: command.sourceId,
                 failure: ProtocolFailure.invalidMessage(
-                    "requestId \(request.requestId) is already in flight."
+                    "requestId \(command.requestId) is already in flight."
                 )
             )
             return
@@ -474,7 +477,9 @@ final class TabBridge {
         if client.pendingCommandCount >= ProtocolVersion.maxInFlightCommands {
             reply(
                 to: descriptor,
-                request: request,
+                requestId: command.requestId,
+                command: command.type,
+                sourceId: command.sourceId,
                 failure: ProtocolFailure.tooManyCommands()
             )
             return
@@ -485,19 +490,35 @@ final class TabBridge {
               let sourceId = source.sourceId else {
             reply(
                 to: descriptor,
-                request: request,
+                requestId: command.requestId,
+                command: command.type,
+                sourceId: command.sourceId,
                 failure: ProtocolFailure.sourceDisconnected(
                     "Chrome is not connected."
                 )
             )
             return
         }
-        if request.sourceId != sourceId {
+        if command.sourceId != sourceId {
             reply(
                 to: descriptor,
-                request: request,
+                requestId: command.requestId,
+                command: command.type,
+                sourceId: command.sourceId,
                 failure: ProtocolFailure.sourceDisconnected(
-                    "Source \(request.sourceId) is no longer connected."
+                    "Source \(command.sourceId) is no longer connected."
+                )
+            )
+            return
+        }
+        if !source.commands.contains(command.type) {
+            reply(
+                to: descriptor,
+                requestId: command.requestId,
+                command: command.type,
+                sourceId: command.sourceId,
+                failure: ProtocolFailure.invalidMessage(
+                    "The Chrome source does not support \"\(command.type)\". Reload the Nostos extension."
                 )
             )
             return
@@ -506,17 +527,20 @@ final class TabBridge {
             >= ProtocolVersion.maxInFlightCommands {
             reply(
                 to: descriptor,
-                request: request,
+                requestId: command.requestId,
+                command: command.type,
+                sourceId: command.sourceId,
                 failure: ProtocolFailure.tooManyCommands()
             )
             return
         }
 
         dispatch(
-            tabId: request.tabId,
+            requestId: command.requestId,
+            command: command.type,
+            payload: payload,
             origin: client,
             originDescriptor: descriptor,
-            originRequestId: request.requestId,
             sourceDescriptor: sourceDescriptor,
             sourceId: sourceId
         )
@@ -530,47 +554,49 @@ final class TabBridge {
                 < ProtocolVersion.maxInFlightCommands else {
             return
         }
-        dispatch(
+        let request = ActivateTab(
             tabId: tabId,
+            requestId: UUID().uuidString,
+            sourceId: sourceId
+        )
+        guard let payload = try? encoder.encode(request) else {
+            return
+        }
+        dispatch(
+            requestId: request.requestId,
+            command: "activate-tab",
+            payload: payload,
             origin: nil,
             originDescriptor: nil,
-            originRequestId: nil,
             sourceDescriptor: sourceDescriptor,
             sourceId: sourceId
         )
     }
 
     private func dispatch(
-        tabId: Int,
+        requestId: String,
+        command: String,
+        payload: Data,
         origin: Client?,
         originDescriptor: Int32?,
-        originRequestId: String?,
         sourceDescriptor: Int32,
         sourceId: String
     ) {
-        let requestId = originRequestId ?? UUID().uuidString
         pendingRequests[requestId] = PendingCommand(
             originDescriptor: originDescriptor,
-            originRequestId: originRequestId,
-            command: "activate-tab",
-            sourceId: sourceId,
-            tabId: tabId
+            command: command,
+            sourceId: sourceId
         )
         pendingBySource[sourceId, default: 0] += 1
         if origin != nil {
             origin?.pendingCommandCount += 1
         }
 
-        send(
-            ActivateTab(tabId: tabId, requestId: requestId, sourceId: sourceId),
-            to: sourceDescriptor,
-            urgent: true
-        )
+        send(rawPayload: payload, to: sourceDescriptor, urgent: true)
     }
 
     private func completeCommand(_ result: CommandResult) {
         guard let pending = takePending(result.requestId),
-              let originRequestId = pending.originRequestId,
               let originDescriptor = pending.originDescriptor,
               let origin = clients[originDescriptor] else {
             return
@@ -578,7 +604,7 @@ final class TabBridge {
         origin.pendingCommandCount = max(0, origin.pendingCommandCount - 1)
         send(
             CommandResult(
-                requestId: originRequestId,
+                requestId: result.requestId,
                 command: result.command,
                 sourceId: pending.sourceId,
                 ok: result.ok,
@@ -603,14 +629,16 @@ final class TabBridge {
 
     private func reply(
         to descriptor: Int32,
-        request: ActivateTab,
+        requestId: String,
+        command: String,
+        sourceId: String,
         failure: ProtocolFailure
     ) {
         send(
             CommandResult(
-                requestId: request.requestId,
-                command: "activate-tab",
-                sourceId: request.sourceId,
+                requestId: requestId,
+                command: command,
+                sourceId: sourceId,
                 ok: false,
                 error: failure
             ),
@@ -641,8 +669,7 @@ final class TabBridge {
 
         for (requestId, pending) in Array(pendingRequests)
         where pending.sourceId == sourceId {
-            guard let originRequestId = pending.originRequestId,
-                  let originDescriptor = pending.originDescriptor,
+            guard let originDescriptor = pending.originDescriptor,
                   let origin = clients[originDescriptor] else {
                 pendingRequests.removeValue(forKey: requestId)
                 continue
@@ -650,7 +677,7 @@ final class TabBridge {
             origin.pendingCommandCount = max(0, origin.pendingCommandCount - 1)
             send(
                 CommandResult(
-                    requestId: originRequestId,
+                    requestId: requestId,
                     command: pending.command,
                     sourceId: pending.sourceId,
                     ok: false,
@@ -807,6 +834,29 @@ final class TabBridge {
         }
     }
 
+    /// Forwards payload bytes exactly as received (plus the line terminator).
+    /// Commands are opaque to the broker; only the envelope was parsed.
+    private func send(
+        rawPayload payload: Data,
+        to descriptor: Int32,
+        urgent: Bool = false
+    ) {
+        guard let client = clients[descriptor] else {
+            return
+        }
+        var line = payload
+        if line.last == 0x0D {
+            line.removeLast()
+        }
+        line.append(0x0A)
+        guard client.queue.enqueue(line, urgent: urgent) else {
+            disconnectClient(descriptor)
+            return
+        }
+        ensureWriteSource(descriptor, client)
+        flushClient(descriptor)
+    }
+
     private func ensureWriteSource(_ descriptor: Int32, _ client: Client) {
         guard client.writeSource == nil else {
             return
@@ -917,7 +967,7 @@ final class TabBridge {
         case snapshot(TabsSnapshot)
         case preview(TabPreview)
         case favicon(TabFavicon)
-        case activateTab(ActivateTab)
+        case command(CommandMessage)
         case commandResult(CommandResult)
         case ignored
 
@@ -938,12 +988,15 @@ final class TabBridge {
                 self = .preview(try TabPreview(from: decoder))
             case "tab-favicon":
                 self = .favicon(try TabFavicon(from: decoder))
-            case "activate-tab":
-                self = .activateTab(try ActivateTab(from: decoder))
             case "command-result":
                 self = .commandResult(try CommandResult(from: decoder))
             default:
-                self = .ignored
+                // Anything else from a consumer is a command envelope.
+                if let command = try? CommandMessage(from: decoder) {
+                    self = .command(command)
+                } else {
+                    self = .ignored
+                }
             }
         }
     }

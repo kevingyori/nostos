@@ -219,7 +219,16 @@ test("service worker sends hello, MRU snapshots with identity, and command resul
     "tab-preview",
     "tab-favicon"
   ]);
-  assert.deepEqual(hello.commands, ["activate-tab"]);
+  assert.deepEqual(hello.commands, [
+    "activate-tab",
+    "close-tabs",
+    "create-group",
+    "add-to-group",
+    "move-tabs",
+    "ungroup-tabs",
+    "update-group",
+    "update-tabs"
+  ]);
 
   // A protocol-version mismatch must be logged clearly.
   const protocolErrors = [];

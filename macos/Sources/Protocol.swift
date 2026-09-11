@@ -361,6 +361,15 @@ struct ActivateTab: Codable, Equatable {
     }
 }
 
+/// The routing envelope every phase 2 command shares. The app forwards the
+/// original payload bytes to the producer, so it never has to understand
+/// command-specific fields.
+struct CommandMessage: Decodable, Equatable {
+    let type: String
+    let requestId: String
+    let sourceId: String
+}
+
 struct CommandResult: Codable, Equatable {
     let type: String
     let requestId: String

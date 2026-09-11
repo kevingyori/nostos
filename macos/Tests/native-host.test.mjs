@@ -175,6 +175,11 @@ try {
     assert.equal(producerHello.protocol.max, 1);
     assert.equal(producerHello.source.sourceId, "source-1");
     assert.equal(producerHello.source.profileId, "profile-1");
+    assert.deepEqual(
+      producerHello.commands,
+      ["activate-tab"],
+      "The host must advertise exactly the extension's supported commands."
+    );
 
     const helloResult = await withTimeout(
       versioned.nativeMessages.next(),

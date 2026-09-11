@@ -178,7 +178,16 @@ test("native host negotiates the producer hello and routes results to the origin
         extensionVersion: "4.6.0"
       },
       publish: ["tabs-snapshot", "tab-preview", "tab-favicon"],
-      commands: ["activate-tab"]
+      commands: [
+        "activate-tab",
+        "close-tabs",
+        "create-group",
+        "add-to-group",
+        "move-tabs",
+        "ungroup-tabs",
+        "update-group",
+        "update-tabs"
+      ]
     });
 
     assert.deepEqual(await harness.nextNativeMessage(), {
@@ -206,6 +215,12 @@ test("native host negotiates the producer hello and routes results to the origin
       assert.equal(
         (hello as { source?: { sourceId: string } }).source?.sourceId,
         "source-1"
+      );
+      assert.ok(
+        (
+          hello as { commands?: string[] }
+        ).commands?.includes("close-tabs"),
+        "The producer hello must advertise every supported command."
       );
     }
 
@@ -265,6 +280,47 @@ test("native host negotiates the producer hello and routes results to the origin
       "quiet",
       "command results must go only to the origin connection"
     );
+
+    // Any advertised phase 2 command is forwarded byte-for-byte, with its
+    // command-specific fields intact.
+    const closeCommand = {
+      type: "close-tabs",
+      requestId: "request-close",
+      sourceId: "source-1",
+      tabIds: [2, 5]
+    };
+    harness.sendClient(0, closeCommand);
+    assert.deepEqual(await harness.nextNativeMessage(), closeCommand);
+
+    const closeResult = {
+      type: "command-result",
+      requestId: "request-close",
+      command: "close-tabs",
+      sourceId: "source-1",
+      ok: false,
+      result: {
+        tabs: [
+          { tabId: 2, ok: true },
+          {
+            tabId: 5,
+            ok: false,
+            error: {
+              code: "tab-not-found",
+              message: "No tab with id 5.",
+              retryable: false
+            }
+          }
+        ]
+      },
+      error: {
+        code: "partial-failure",
+        message: "1 of 2 tabs failed.",
+        retryable: false
+      }
+    };
+    const closeOrigin = harness.nextClientMessage(0);
+    harness.sendNative(closeResult);
+    assert.deepEqual(await closeOrigin, closeResult);
   } finally {
     await harness.close();
   }

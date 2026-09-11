@@ -106,6 +106,48 @@ impl AppClient {
         request
     }
 
+    /// Reads any command and asserts the shared routing fields.
+    fn expect_command(&mut self, command: &str) -> Value {
+        let request = self.next_message();
+        assert_eq!(request["type"], command);
+        assert_eq!(request["sourceId"], "source-1");
+        let request_id = request["requestId"].as_str().unwrap_or_default();
+        assert_eq!(request_id.len(), 26, "not a ULID: {request}");
+        request
+    }
+
+    /// Answers a command with a successful `command-result`.
+    fn complete_command(&mut self, request: &Value, result: Value) {
+        self.send(&json!({
+            "type": "command-result",
+            "requestId": request["requestId"],
+            "command": request["type"],
+            "sourceId": "source-1",
+            "ok": true,
+            "result": result
+        }));
+    }
+
+    /// Answers a command with a structured failure and an optional result.
+    fn fail_command(&mut self, request: &Value, code: &str, message: &str, result: Value) {
+        let mut response = json!({
+            "type": "command-result",
+            "requestId": request["requestId"],
+            "command": request["type"],
+            "sourceId": "source-1",
+            "ok": false,
+            "error": {
+                "code": code,
+                "message": message,
+                "retryable": false
+            }
+        });
+        if !result.is_null() {
+            response["result"] = result;
+        }
+        self.send(&response);
+    }
+
     /// Answers the CLI's `activate-tab` command with a successful
     /// `command-result`.
     fn complete_activation(&mut self, tab_id: i64) {
@@ -723,4 +765,439 @@ fn help_prints_usage_without_a_connection() {
     assert_eq!(code, 0);
     assert!(stdout.contains("Usage:"), "{stdout}");
     assert!(stdout.contains("nostos switch <selector>"), "{stdout}");
+    assert!(stdout.contains("nostos group --add"), "{stdout}");
+}
+
+/// The ordered fixture with a second group also titled "Work".
+fn ambiguous_group_snapshot() -> Value {
+    let mut snapshot = ordered_snapshot();
+    snapshot["groups"][1]["title"] = json!("Work");
+    snapshot
+}
+
+#[test]
+fn close_resolves_selectors_and_deduplicates() {
+    let socket = TempSocket::new();
+    let app = FakeApp::start(&socket.path);
+    let cli = start_cli(&["close", "1", "3", "1"], &socket.path, &[]);
+    let mut client = app.accept();
+    client.expect_hello();
+    client.send(&ordered_snapshot());
+
+    let request = client.expect_command("close-tabs");
+    assert_eq!(request["tabIds"], json!([6, 9]));
+    client.complete_command(
+        &request,
+        json!({
+            "tabs": [
+                { "tabId": 6, "ok": true },
+                { "tabId": 9, "ok": true }
+            ]
+        }),
+    );
+
+    let (code, stdout, stderr) = cli.wait();
+    assert_eq!(code, 0);
+    assert_eq!(stderr, "");
+    assert_eq!(stdout, "Closed 2 tabs.\n");
+}
+
+#[test]
+fn close_reports_partial_failures_and_exits_nonzero() {
+    let socket = TempSocket::new();
+    let app = FakeApp::start(&socket.path);
+    let cli = start_cli(&["close", "1", "3"], &socket.path, &[]);
+    let mut client = app.accept();
+    client.expect_hello();
+    client.send(&ordered_snapshot());
+
+    let request = client.expect_command("close-tabs");
+    assert_eq!(request["tabIds"], json!([6, 9]));
+    client.fail_command(
+        &request,
+        "partial-failure",
+        "1 of 2 tabs failed.",
+        json!({
+            "tabs": [
+                { "tabId": 6, "ok": true },
+                {
+                    "tabId": 9,
+                    "ok": false,
+                    "error": {
+                        "code": "tab-not-found",
+                        "message": "No tab with id 9.",
+                        "retryable": false
+                    }
+                }
+            ]
+        }),
+    );
+
+    let (code, stdout, stderr) = cli.wait();
+    assert_eq!(code, 1);
+    assert_eq!(stdout, "Closed 1 tab.\n");
+    assert!(
+        stderr.contains("tab 9: No tab with id 9. (tab-not-found)"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("partial-failure"), "{stderr}");
+}
+
+#[test]
+fn close_json_prints_the_command_result_even_on_failure() {
+    let socket = TempSocket::new();
+    let app = FakeApp::start(&socket.path);
+    let cli = start_cli(&["close", "1", "--json"], &socket.path, &[]);
+    let mut client = app.accept();
+    client.expect_hello();
+    client.send(&ordered_snapshot());
+
+    let request = client.expect_command("close-tabs");
+    client.fail_command(
+        &request,
+        "tab-not-found",
+        "No tab with id 6.",
+        json!({
+            "tabs": [
+                {
+                    "tabId": 6,
+                    "ok": false,
+                    "error": {
+                        "code": "tab-not-found",
+                        "message": "No tab with id 6.",
+                        "retryable": false
+                    }
+                }
+            ]
+        }),
+    );
+
+    let (code, stdout, stderr) = cli.wait();
+    assert_eq!(code, 1);
+    let parsed: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(parsed["ok"], false);
+    assert_eq!(parsed["command"], "close-tabs");
+    assert_eq!(parsed["result"]["tabs"][0]["tabId"], 6);
+    assert!(
+        stderr.contains("No tab with id 6. (tab-not-found)"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn move_sends_the_destination_and_reports_observed_state() {
+    let socket = TempSocket::new();
+    let app = FakeApp::start(&socket.path);
+    let cli = start_cli(
+        &["move", "1", "2", "--window", "2", "--index", "0"],
+        &socket.path,
+        &[],
+    );
+    let mut client = app.accept();
+    client.expect_hello();
+    client.send(&ordered_snapshot());
+
+    let request = client.expect_command("move-tabs");
+    assert_eq!(request["tabIds"], json!([6, 5]));
+    assert_eq!(request["destination"], json!({ "windowId": 2, "index": 0 }));
+    client.complete_command(
+        &request,
+        json!({
+            "tabs": [
+                {
+                    "tabId": 6,
+                    "ok": true,
+                    "observed": {
+                        "windowId": 2,
+                        "index": 0,
+                        "groupId": null,
+                        "pinned": true
+                    }
+                },
+                {
+                    "tabId": 5,
+                    "ok": true,
+                    "observed": {
+                        "windowId": 2,
+                        "index": 1,
+                        "groupId": 4,
+                        "pinned": false
+                    }
+                }
+            ]
+        }),
+    );
+
+    let (code, stdout, stderr) = cli.wait();
+    assert_eq!(code, 0);
+    assert_eq!(stderr, "");
+    assert_eq!(stdout, "Moved 2 tabs.\n");
+}
+
+#[test]
+fn move_needs_a_destination() {
+    let socket = TempSocket::new();
+    let cli = start_cli(&["move", "1"], &socket.path, &[("NOSTOS_TIMEOUT_MS", "200")]);
+
+    let (code, stdout, stderr) = cli.wait();
+    assert_eq!(code, 1);
+    assert_eq!(stdout, "");
+    assert!(stderr.contains("needs --window"), "{stderr}");
+}
+
+#[test]
+fn group_creates_one_group_per_window() {
+    let socket = TempSocket::new();
+    let app = FakeApp::start(&socket.path);
+    let cli = start_cli(
+        &["group", "Work", "1", "2", "3", "--color", "blue"],
+        &socket.path,
+        &[],
+    );
+    let mut client = app.accept();
+    client.expect_hello();
+    client.send(&ordered_snapshot());
+
+    let request = client.expect_command("create-group");
+    assert_eq!(request["tabIds"], json!([6, 5, 9]));
+    assert_eq!(request["title"], "Work");
+    assert_eq!(request["color"], "blue");
+    assert_eq!(request["windowPolicy"], "per-window");
+    client.complete_command(
+        &request,
+        json!({
+            "groups": [
+                { "groupId": 4, "windowId": 1, "tabIds": [6, 5], "ok": true },
+                { "groupId": 8, "windowId": 2, "tabIds": [9], "ok": true }
+            ]
+        }),
+    );
+
+    let (code, stdout, stderr) = cli.wait();
+    assert_eq!(code, 0);
+    assert_eq!(stderr, "");
+    assert_eq!(stdout, "Created 2 groups.\n");
+}
+
+#[test]
+fn group_add_resolves_the_title_and_window() {
+    let socket = TempSocket::new();
+    let app = FakeApp::start(&socket.path);
+    let cli = start_cli(&["group", "--add", "Work", "1"], &socket.path, &[]);
+    let mut client = app.accept();
+    client.expect_hello();
+    client.send(&ordered_snapshot());
+
+    let request = client.expect_command("add-to-group");
+    assert_eq!(request["groupId"], 4);
+    assert_eq!(request["expectedWindowId"], 1);
+    assert_eq!(request["tabIds"], json!([6]));
+    client.complete_command(
+        &request,
+        json!({
+            "groupId": 4,
+            "tabs": [
+                { "tabId": 6, "ok": true, "changed": true, "groupId": 4 }
+            ]
+        }),
+    );
+
+    let (code, stdout, stderr) = cli.wait();
+    assert_eq!(code, 0);
+    assert_eq!(stderr, "");
+    assert_eq!(stdout, "Added 1 tab to group 4 (Work).\n");
+}
+
+#[test]
+fn group_add_rejects_tabs_from_another_window() {
+    let socket = TempSocket::new();
+    let app = FakeApp::start(&socket.path);
+    let cli = start_cli(&["group", "--add", "Work", "1", "3"], &socket.path, &[]);
+    let mut client = app.accept();
+    client.expect_hello();
+    client.send(&ordered_snapshot());
+
+    let (code, stdout, stderr) = cli.wait();
+    assert_eq!(code, 1);
+    assert_eq!(stdout, "");
+    assert!(stderr.contains("must be in that window"), "{stderr}");
+}
+
+#[test]
+fn update_group_sends_the_requested_changes() {
+    let socket = TempSocket::new();
+    let app = FakeApp::start(&socket.path);
+    let cli = start_cli(
+        &[
+            "update-group",
+            "Work",
+            "--title",
+            "Deep Work",
+            "--color",
+            "red",
+            "--collapsed",
+        ],
+        &socket.path,
+        &[],
+    );
+    let mut client = app.accept();
+    client.expect_hello();
+    client.send(&ordered_snapshot());
+
+    let request = client.expect_command("update-group");
+    assert_eq!(request["groupId"], 4);
+    assert_eq!(request["expectedWindowId"], 1);
+    assert_eq!(
+        request["changes"],
+        json!({ "title": "Deep Work", "color": "red", "collapsed": true })
+    );
+    client.complete_command(&request, json!({}));
+
+    let (code, stdout, stderr) = cli.wait();
+    assert_eq!(code, 0);
+    assert_eq!(stderr, "");
+    assert_eq!(stdout, "Updated group 4 (Work).\n");
+}
+
+#[test]
+fn update_group_reports_ambiguous_titles() {
+    let socket = TempSocket::new();
+    let app = FakeApp::start(&socket.path);
+    let cli = start_cli(&["update-group", "Work", "--collapsed"], &socket.path, &[]);
+    let mut client = app.accept();
+    client.expect_hello();
+    client.send(&ambiguous_group_snapshot());
+
+    let (code, stdout, stderr) = cli.wait();
+    assert_eq!(code, 1);
+    assert_eq!(stdout, "");
+    assert!(stderr.contains("matches 2 groups"), "{stderr}");
+    assert!(stderr.contains("4  Work (window 1)"), "{stderr}");
+    assert!(stderr.contains("5  Work (window 2)"), "{stderr}");
+}
+
+#[test]
+fn pin_sends_an_update_tabs_change() {
+    let socket = TempSocket::new();
+    let app = FakeApp::start(&socket.path);
+    let cli = start_cli(&["pin", "2"], &socket.path, &[]);
+    let mut client = app.accept();
+    client.expect_hello();
+    client.send(&ordered_snapshot());
+
+    let request = client.expect_command("update-tabs");
+    assert_eq!(request["tabIds"], json!([5]));
+    assert_eq!(request["changes"], json!({ "pinned": true }));
+    client.complete_command(
+        &request,
+        json!({ "tabs": [{ "tabId": 5, "ok": true, "changed": true }] }),
+    );
+
+    let (code, stdout, stderr) = cli.wait();
+    assert_eq!(code, 0);
+    assert_eq!(stderr, "");
+    assert_eq!(stdout, "Pinned 1 tab.\n");
+}
+
+#[test]
+fn unmute_sends_an_update_tabs_change() {
+    let socket = TempSocket::new();
+    let app = FakeApp::start(&socket.path);
+    let cli = start_cli(&["unmute", "3"], &socket.path, &[]);
+    let mut client = app.accept();
+    client.expect_hello();
+    client.send(&ordered_snapshot());
+
+    let request = client.expect_command("update-tabs");
+    assert_eq!(request["tabIds"], json!([9]));
+    assert_eq!(request["changes"], json!({ "muted": false }));
+    client.complete_command(
+        &request,
+        json!({ "tabs": [{ "tabId": 9, "ok": true, "changed": true }] }),
+    );
+
+    let (code, stdout, stderr) = cli.wait();
+    assert_eq!(code, 0);
+    assert_eq!(stderr, "");
+    assert_eq!(stdout, "Unmuted 1 tab.\n");
+}
+
+#[test]
+fn ungroup_sends_ungroup_tabs() {
+    let socket = TempSocket::new();
+    let app = FakeApp::start(&socket.path);
+    let cli = start_cli(&["ungroup", "2"], &socket.path, &[]);
+    let mut client = app.accept();
+    client.expect_hello();
+    client.send(&ordered_snapshot());
+
+    let request = client.expect_command("ungroup-tabs");
+    assert_eq!(request["tabIds"], json!([5]));
+    client.complete_command(
+        &request,
+        json!({
+            "tabs": [
+                { "tabId": 5, "ok": true, "changed": true, "groupId": null }
+            ]
+        }),
+    );
+
+    let (code, stdout, stderr) = cli.wait();
+    assert_eq!(code, 0);
+    assert_eq!(stderr, "");
+    assert_eq!(stdout, "Ungrouped 1 tab.\n");
+}
+
+#[test]
+fn groups_lists_group_state() {
+    let socket = TempSocket::new();
+    let app = FakeApp::start(&socket.path);
+    let cli = start_cli(&["groups"], &socket.path, &[]);
+    let mut client = app.accept();
+    client.expect_hello();
+    client.send(&ordered_snapshot());
+
+    let (code, stdout, stderr) = cli.wait();
+    assert_eq!(code, 0);
+    assert_eq!(stderr, "");
+    assert_eq!(
+        stdout,
+        "4  Work (blue, 1 tab, window 1)\n5  (untitled) (grey, 1 tab, window 2, collapsed)\n"
+    );
+}
+
+#[test]
+fn groups_json_includes_member_tab_ids() {
+    let socket = TempSocket::new();
+    let app = FakeApp::start(&socket.path);
+    let cli = start_cli(&["groups", "--json"], &socket.path, &[]);
+    let mut client = app.accept();
+    client.expect_hello();
+    client.send(&ordered_snapshot());
+
+    let (code, stdout, stderr) = cli.wait();
+    assert_eq!(code, 0);
+    assert_eq!(stderr, "");
+    let parsed: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(
+        parsed,
+        json!([
+            {
+                "id": 4,
+                "windowId": 1,
+                "title": "Work",
+                "color": "blue",
+                "collapsed": false,
+                "tabIds": [5]
+            },
+            {
+                "id": 5,
+                "windowId": 2,
+                "title": "",
+                "color": "grey",
+                "collapsed": true,
+                "tabIds": [9]
+            }
+        ])
+    );
 }

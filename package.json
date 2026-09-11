@@ -15,7 +15,7 @@
     "install:app": "sh macos/install-app.sh",
     "swift": "sh macos/run-app.sh",
     "test:cli": "cargo test --manifest-path cli/Cargo.toml --quiet",
-    "test:js": "tsc -p tsconfig.json && bun test --isolate test/protocol.test.ts test/native-host.test.ts test/mainsw.test.mjs test/mainsw-steady-state.test.mjs",
+    "test:js": "tsc -p tsconfig.json && bun test --isolate test/protocol.test.ts test/native-host.test.ts test/mainsw.test.mjs test/mainsw-commands.test.mjs test/mainsw-steady-state.test.mjs",
     "test:swift": "sh macos/test.sh",
     "test": "bun run test:js && bun run test:cli && bun run test:swift"
   },

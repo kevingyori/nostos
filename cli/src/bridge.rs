@@ -22,6 +22,14 @@ pub struct ConnectedSnapshot {
     pub parsed: Snapshot,
 }
 
+/// A completed command round trip. Protocol-level failures (timeout,
+/// disconnect, handshake errors) are `Err`; a well-formed result that reports
+/// `ok: false` is still `Ok` so callers can print it and exit nonzero.
+pub struct CommandOutcome {
+    pub raw: Value,
+    pub parsed: CommandResult,
+}
+
 pub struct Bridge {
     connection: HostConnection,
     snapshot: Option<ConnectedSnapshot>,
@@ -124,7 +132,15 @@ impl Bridge {
         Ok(self.snapshot.as_ref().expect("snapshot was just set"))
     }
 
-    pub fn activate(&mut self, tab_id: i64, timeout: Duration) -> Result<()> {
+    /// Sends one command envelope and waits for the correlated result.
+    /// `fields` is merged into the command object after `type`, `requestId`,
+    /// and `sourceId`.
+    pub fn run_command(
+        &mut self,
+        command: &str,
+        fields: Value,
+        timeout: Duration,
+    ) -> Result<CommandOutcome> {
         let source_id = self
             .snapshot
             .as_ref()
@@ -136,19 +152,25 @@ impl Bridge {
                 )
             })?;
         let request_id = request_id();
-        let deadline = Instant::now() + timeout;
-        self.connection.send(&serde_json::json!({
-            "type": "activate-tab",
+        let mut message = serde_json::json!({
+            "type": command,
             "requestId": request_id,
             "sourceId": source_id,
-            "tabId": tab_id,
-        }))?;
+        });
+        if let (Value::Object(object), Value::Object(fields)) = (&mut message, fields) {
+            for (key, value) in fields {
+                object.insert(key, value);
+            }
+        }
+        self.connection.send(&message)?;
+
+        let deadline = Instant::now() + timeout;
         loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
-                return Err(outcome_unknown(
-                    "Chrome did not answer the switch request before the timeout",
-                ));
+                return Err(outcome_unknown(&format!(
+                    "Chrome did not answer the {command} request before the timeout"
+                )));
             }
             match self.connection.messages.recv_timeout(remaining) {
                 Ok(Incoming::Message(value)) => {
@@ -156,25 +178,22 @@ impl Bridge {
                         self.snapshot = Some(ConnectedSnapshot { raw: value, parsed });
                         continue;
                     }
-                    if let Some(result) = parse_command_result(&value) {
-                        if result.request_id == request_id {
-                            if result.ok {
-                                return Ok(());
-                            }
-                            return Err(command_failed(&result));
+                    if let Some(parsed) = parse_command_result(&value) {
+                        if parsed.request_id == request_id {
+                            return Ok(CommandOutcome { raw: value, parsed });
                         }
                     }
                 }
                 Ok(Incoming::Error(error)) => return Err(CliError::new(error)),
                 Err(RecvTimeoutError::Timeout) => {
-                    return Err(outcome_unknown(
-                        "Chrome did not answer the switch request before the timeout",
-                    ));
+                    return Err(outcome_unknown(&format!(
+                        "Chrome did not answer the {command} request before the timeout"
+                    )));
                 }
                 Err(RecvTimeoutError::Disconnected) => {
-                    return Err(outcome_unknown(
-                        "The Nostos app disconnected after the switch was sent",
-                    ));
+                    return Err(outcome_unknown(&format!(
+                        "The Nostos app disconnected after the {command} command was sent"
+                    )));
                 }
             }
         }
@@ -311,16 +330,6 @@ fn hello_failed(result: &HelloResult) -> CliError {
         None => CliError::new(format!(
             "Nostos could not negotiate a protocol version. {guidance}"
         )),
-    }
-}
-
-fn command_failed(result: &CommandResult) -> CliError {
-    match &result.error {
-        Some(error) => CliError::new(format!(
-            "Chrome could not switch tabs: {}",
-            describe_error(error)
-        )),
-        None => CliError::new("Chrome could not switch tabs: unknown error"),
     }
 }
 

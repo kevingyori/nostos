@@ -613,7 +613,16 @@ private func producerHello(sourceId: String) -> HelloMessage {
             extensionVersion: "4.6.0"
         ),
         publish: ["tabs-snapshot", "tab-preview", "tab-favicon"],
-        commands: ["activate-tab"]
+        commands: [
+            "activate-tab",
+            "close-tabs",
+            "create-group",
+            "add-to-group",
+            "move-tabs",
+            "ungroup-tabs",
+            "update-group",
+            "update-tabs"
+        ]
     )
 }
 
@@ -752,6 +761,124 @@ private func testBridgeServesV1ToolClients() throws {
     try expect(
         toolCommandResult == result,
         "Bridge must relay the producer result unchanged."
+    )
+}
+
+private struct CloseTabsCommand: Codable, Equatable {
+    let type: String
+    let requestId: String
+    let sourceId: String
+    let tabIds: [Int]
+}
+
+private func testBridgeRoutesGenericCommands() throws {
+    let socketPath = "/tmp/nostos-swift-commands-\(getpid()).sock"
+    defer {
+        try? FileManager.default.removeItem(atPath: socketPath)
+    }
+
+    let bridge = TabBridge(socketPath: socketPath)
+    try bridge.start()
+    defer { bridge.stop() }
+
+    let host = try connectClient(to: socketPath)
+    defer { Darwin.close(host) }
+    try sendMessage(producerHello(sourceId: "source-1"), to: host)
+    _ = try readMessage(HelloResultMessage.self, from: host)
+    try sendMessage(
+        TabsSnapshot(
+            type: "tabs-snapshot",
+            sourceId: "source-1",
+            profileId: "profile-1",
+            revision: 1,
+            generatedAt: 1,
+            activeTabId: 1,
+            tabs: [tab(id: 1, active: true), tab(id: 2)]
+        ),
+        to: host
+    )
+
+    let tool = try connectClient(to: socketPath)
+    defer { Darwin.close(tool) }
+    try sendMessage(consumerHello(), to: tool)
+    _ = try readMessage(HelloResultMessage.self, from: tool)
+    _ = try readMessage(TabsSnapshot.self, from: tool)
+
+    let command = CloseTabsCommand(
+        type: "close-tabs",
+        requestId: "close-1",
+        sourceId: "source-1",
+        tabIds: [1, 2]
+    )
+    try sendMessage(command, to: tool)
+    guard let forwarded = try readMessage(
+        CloseTabsCommand.self,
+        from: host
+    ) else {
+        throw TestFailure(
+            description: "Bridge must forward generic commands to the producer."
+        )
+    }
+    try expect(
+        forwarded == command,
+        "Bridge must forward command payloads unchanged."
+    )
+
+    let result = CommandResult(
+        requestId: "close-1",
+        command: "close-tabs",
+        sourceId: "source-1",
+        ok: false,
+        result: .object([
+            "tabs": .array([
+                .object(["tabId": .number(1), "ok": .bool(true)]),
+                .object([
+                    "tabId": .number(2),
+                    "ok": .bool(false),
+                    "error": .object([
+                        "code": .string("tab-not-found"),
+                        "message": .string("No tab with id 2."),
+                        "retryable": .bool(false)
+                    ])
+                ])
+            ])
+        ]),
+        error: ProtocolFailure(
+            code: "partial-failure",
+            message: "1 of 2 tabs failed.",
+            retryable: false
+        )
+    )
+    try sendMessage(result, to: host)
+    guard let relayed = try readMessage(CommandResult.self, from: tool) else {
+        throw TestFailure(
+            description: "Bridge must relay generic command results."
+        )
+    }
+    try expect(
+        relayed == result,
+        "Bridge must relay per-item results unchanged."
+    )
+
+    // A command the producer never advertised is rejected before dispatch.
+    let unsupported = CloseTabsCommand(
+        type: "launch-missiles",
+        requestId: "missile-1",
+        sourceId: "source-1",
+        tabIds: [1]
+    )
+    try sendMessage(unsupported, to: tool)
+    guard let rejection = try readMessage(
+        CommandResult.self,
+        from: tool
+    ) else {
+        throw TestFailure(
+            description: "Bridge must reject unsupported commands."
+        )
+    }
+    try expect(
+        !rejection.ok && rejection.error?.code == "invalid-message",
+        "Unsupported commands must fail with invalid-message."
     )
 }
 
@@ -1154,6 +1281,7 @@ do {
     try testBridgeRoundTrip()
     try testBridgeAcceptsImagesBeforeFirstSnapshot()
     try testBridgeServesV1ToolClients()
+    try testBridgeRoutesGenericCommands()
     try testBridgeRoutesResultsOnlyToOrigin()
     try testBridgeReportsUnknownOutcomes()
     try testKeyboardRouting()

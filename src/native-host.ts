@@ -4,7 +4,7 @@ import {
   BoundedLineQueue,
   encodeJsonLine,
   encodeNativeMessage,
-  isActivateTab,
+  isCommand,
   isCommandResult,
   isHello,
   isHelloResult,
@@ -18,6 +18,7 @@ import {
   PROTOCOL_LIMITS,
   PROTOCOL_RANGE,
   protocolError,
+  SUPPORTED_COMMANDS,
   type Hello,
   type ProtocolError,
   type TabFavicon,
@@ -34,6 +35,7 @@ interface Producer {
   sourceId: string;
   profileId?: string;
   extensionVersion?: string;
+  commands: string[];
 }
 
 interface AppConnection {
@@ -221,7 +223,7 @@ function sendProducerHello(connection: AppConnection): void {
     },
     source: producerSource(),
     publish: ["tabs-snapshot", "tab-preview", "tab-favicon"],
-    commands: ["activate-tab"]
+    commands: producer.commands
   };
   sendLine(connection, encodeJsonLine(hello), { priority: "urgent" });
 }
@@ -250,6 +252,7 @@ function replayState(connection: AppConnection): void {
 function replyCommandError(
   connection: AppConnection,
   requestId: string,
+  command: string,
   sourceId: string,
   error: ProtocolError
 ): void {
@@ -258,7 +261,7 @@ function replyCommandError(
     encodeJsonLine({
       type: "command-result",
       requestId,
-      command: "activate-tab",
+      command,
       sourceId,
       ok: false,
       error
@@ -282,11 +285,12 @@ function handleAppMessage(
     return;
   }
 
-  if (isActivateTab(message)) {
+  if (isCommand(message)) {
     if (!producer) {
       replyCommandError(
         connection,
         message.requestId,
+        message.type,
         message.sourceId,
         protocolError("source-disconnected", "Chrome is not connected.", true)
       );
@@ -296,6 +300,7 @@ function handleAppMessage(
       replyCommandError(
         connection,
         message.requestId,
+        message.type,
         message.sourceId,
         protocolError(
           "source-disconnected",
@@ -311,6 +316,7 @@ function handleAppMessage(
       replyCommandError(
         connection,
         message.requestId,
+        message.type,
         producer.sourceId,
         protocolError(
           "too-many-commands",
@@ -358,7 +364,8 @@ function handleChromeMessage(message: unknown): void {
         : { profileId: message.source.profileId }),
       ...(message.source?.extensionVersion === undefined
         ? {}
-        : { extensionVersion: message.source.extensionVersion })
+        : { extensionVersion: message.source.extensionVersion }),
+      commands: message.commands ?? [...SUPPORTED_COMMANDS]
     };
     process.stdout.write(
       encodeNativeMessage({

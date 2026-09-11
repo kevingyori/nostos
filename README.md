@@ -192,16 +192,46 @@ bun run cli -- switch 2
 
 `list` prints open tabs grouped by window in sidebar order (pinned first,
 groups contiguous, as in Chrome's tab strip), one per line, with `*` on the
-active tab and a number that `switch` accepts. Lines annotate group membership
-and tab state, for example `  2  [Work] Docs (docs.google.com) [pinned]`.
-`list --mru` switches to most-recently-used order; `switch --mru` interprets
-its list numbers the same way. `switch` also takes a tab id or a
-case-insensitive substring of a tab's title or URL; an ambiguous match prints
-the candidates and exits nonzero. `list --json` prints the full snapshot for
-scripts: a flat `tabs` array with every field, plus the `groups` those tabs
-reference, using the shape documented under [Message
+active tab and a number that the tab commands accept. Lines annotate group
+membership and tab state, for example `  2  [Work] Docs (docs.google.com)
+[pinned]`. `list --mru` switches to most-recently-used order; `switch --mru`
+interprets its list numbers the same way. `list --json` prints the full
+snapshot for scripts: a flat `tabs` array with every field, plus the `groups`
+those tabs reference, using the shape documented under [Message
 interface](#message-interface). Tab ids in that output are the unambiguous
 selectors.
+
+Tab commands take one or more selectors — a list number, a tab id, or a
+case-insensitive substring of the title or URL. An ambiguous match prints the
+candidates and exits nonzero; repeated selectors for one tab collapse into
+one.
+
+```sh
+nostos close 3 5              # close tabs 3 and 5 in list order
+nostos move 2 --window 1 --index 0
+nostos group "Work" 1 2 3 --color blue
+nostos group --add Work 7     # add tab 7 to the group named Work
+nostos update-group Work --title "Deep Work" --collapsed
+nostos ungroup 2
+nostos pin 4 ; nostos unpin 4
+nostos mute 6 ; nostos unmute 6
+nostos groups                 # list groups, colors, sizes, and windows
+```
+
+Groups are identified by a numeric id or, for `group --add` and
+`update-group`, by a case-insensitive title match. A title that matches more
+than one group prints the candidate ids. `group` creates one group per window
+when the selected tabs span windows and never moves tabs between windows;
+`move` refuses to pull tabs out of a group, move a group across windows, or
+mix pinned and unpinned tabs. `pin` refuses a grouped tab until it is
+ungrouped. Every tab command and `groups` supports `--json`: commands print
+the full `command-result` so scripts can read per-tab outcomes, and `groups`
+prints the group array with member tab ids.
+
+Bulk commands are not atomic: Chrome applies them one tab at a time, and each
+item reports its own success, failure, and re-queried state. A partial failure
+prints the successful summary on stdout, per-tab failures on stderr, and exits
+nonzero.
 
 Commands are one-shot: each connects to the app, reads its latest snapshot, and
 exits. Commands wait three seconds before reporting that Nostos or Chrome is
@@ -328,6 +358,41 @@ commands to the profile source that produced it. Every command names that
   "result": {}
 }
 ```
+
+Bulk commands answer with per-tab items; `ok` is true only when every item
+succeeded, and a partial failure still carries the result:
+
+```json
+{
+  "type": "command-result",
+  "requestId": "01J...",
+  "command": "close-tabs",
+  "sourceId": "9f21...",
+  "ok": false,
+  "result": {
+    "tabs": [
+      { "tabId": 12, "ok": true },
+      {
+        "tabId": 13,
+        "ok": false,
+        "error": {
+          "code": "tab-not-found",
+          "message": "No tab with id 13.",
+          "retryable": false
+        }
+      }
+    ]
+  },
+  "error": {
+    "code": "partial-failure",
+    "message": "1 of 2 tabs failed.",
+    "retryable": false
+  }
+}
+```
+
+The full command and result reference lives in
+[docs/protocol.md](docs/protocol.md).
 
 `nostos list --json` prints the snapshot with its identity fields as received.
 

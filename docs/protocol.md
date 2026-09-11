@@ -88,7 +88,16 @@ that sent the command, whether or not `command-result` is listed.
     "extensionVersion": "4.6.0"
   },
   "publish": ["tabs-snapshot", "tab-preview", "tab-favicon"],
-  "commands": ["activate-tab"]
+  "commands": [
+    "activate-tab",
+    "close-tabs",
+    "create-group",
+    "add-to-group",
+    "move-tabs",
+    "ungroup-tabs",
+    "update-group",
+    "update-tabs"
+  ]
 }
 ```
 
@@ -246,27 +255,108 @@ Failure:
 `ok: true` means every requested postcondition was achieved. `result` may
 still be present when `ok` is false (phase 2 per-item outcomes).
 
-Error codes used in phase 0:
+Error codes:
 
 | Code | Meaning | Retryable |
 | --- | --- | --- |
 | `source-disconnected` | No producer owns `sourceId`; nothing was dispatched | yes |
 | `outcome-unknown` | Dispatched, then the producer disconnected or timed out | no |
 | `tab-not-found` | The tab id is unknown to the producer | no |
+| `group-not-found` | The group id is unknown to the producer | no |
+| `stale-window` | A window precondition no longer holds (moved or closed) | no |
+| `precondition-failed` | The request is valid but unsafe or unsupported in v1 | no |
+| `partial-failure` | Some per-item operations succeeded and some failed | no |
 | `command-failed` | The producer reported a failure with no more specific code | no |
 | `too-many-commands` | In-flight cap reached | yes |
-| `invalid-message` | Malformed command payload | no |
+| `invalid-message` | Malformed payload or unsupported command | no |
 | `protocol-version-mismatch` | No common protocol version | no |
 
 The CLI converts errors to `nostos: <message>` on stderr and a nonzero exit.
 
+`commands` lists what the producer supports. The app routes a command only
+when the source advertised it; otherwise the command fails with
+`invalid-message` before dispatch.
+
 ## Commands
 
-Phase 0 defines one command; phase 2 adds the rest with the same envelope.
+Every command is a top-level message with the shared envelope:
 
-| Command | Payload | Result |
+- `type`: the command name.
+- `requestId`: a client-generated ULID, unique among the connection's in-flight
+  requests.
+- `sourceId`: the source of the snapshot the client resolved its tab ids
+  against.
+
+Command-specific fields follow. The CLI builds these commands; agents that
+speak the socket directly send the same JSON.
+
+| Command | Fields | Result |
 | --- | --- | --- |
 | `activate-tab` | `tabId` | `{}` |
+| `close-tabs` | `tabIds` | `{ tabs: [per-tab] }` |
+| `move-tabs` | `tabIds`, `destination: { windowId?, index? }` | `{ tabs: [per-tab with observed state] }` |
+| `create-group` | `tabIds`, `title`, `color?`, `windowPolicy: "per-window"` | `{ groups: [per-window] }` |
+| `add-to-group` | `groupId`, `expectedWindowId`, `tabIds` | `{ groupId, tabs: [per-tab] }` |
+| `ungroup-tabs` | `tabIds` | `{ tabs: [per-tab with changed] }` |
+| `update-group` | `groupId`, `expectedWindowId`, `changes: { title?, color?, collapsed? }` | `{}` |
+| `update-tabs` | `tabIds`, `changes: { pinned?, muted? }` | `{ tabs: [per-tab with changed] }` |
+
+`tabIds` is a non-empty array of unique tab ids. `groupId`s are numeric and
+session-scoped; titles are never sent as identity.
+
+### Per-tab items
+
+`close-tabs`, `move-tabs`, `add-to-group`, `ungroup-tabs`, and `update-tabs`
+report one item per requested tab, in request order:
+
+```json
+{ "tabId": 12, "ok": true, "changed": true,
+  "observed": { "windowId": 1, "index": 3, "groupId": null, "pinned": false } }
+```
+
+- `ok` is per item. `changed` is present where a no-op success is possible;
+  muting an already-muted tab succeeds with `changed: false`.
+- `observed` carries the re-queried final state for `move-tabs`: `windowId`,
+  `index`, `groupId` (null when ungrouped), and `pinned`.
+- Failed items carry an `error` with the same structured shape as top-level
+  errors. `{ "tabId": 12, "ok": false, "error": { ... } }`.
+
+The top-level `ok` is true only when every item succeeded. When only some did,
+the result is still present and the top-level error is
+`partial-failure`; when every item failed, the first item's error is used.
+
+### create-group items
+
+`create-group` creates one same-titled group per window that has selected tabs
+and never moves tabs between windows. Items are keyed by window:
+
+```json
+{ "groups": [
+  { "windowId": 1, "groupId": 4, "tabIds": [12, 13], "ok": true },
+  { "windowId": 2, "tabIds": [21], "ok": false, "error": { ... } }
+] }
+```
+
+### Semantics
+
+- Bulk operations are not atomic. The extension prevalidates, executes
+  serially, re-queries every target, and reports per-item outcomes. It never
+  rolls back and never claims atomicity.
+- `close-tabs` treats a missing tab as `tab-not-found`; closing is not
+  idempotent.
+- `move-tabs` rejects: a grouped tab crossing windows, moving a subset of a
+  group, an ungrouped tab targeting another group's interior, and batches
+  mixing pinned and unpinned tabs. Pinned state is preserved and reported.
+- `create-group` and `add-to-group` reject pinned tabs; `update-tabs` rejects
+  pinning a grouped tab.
+- `add-to-group` requires every tab in `expectedWindowId`, which is a
+  stale-state precondition, not identity. `update-group` checks
+  `expectedWindowId` the same way.
+- `update-tabs` applies only the requested properties and reports `changed`.
+- `create-group` accepts `color` from Chrome's palette: `grey`, `blue`, `red`,
+  `yellow`, `green`, `pink`, `purple`, `cyan`, `orange`.
+- A prevalidation rejection is `precondition-failed`, not `invalid-message`;
+  malformed payloads are `invalid-message`.
 
 ## Mutation ordering
 

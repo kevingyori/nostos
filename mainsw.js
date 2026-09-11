@@ -14,6 +14,29 @@ const MAX_FAVICON_CACHE_ENTRIES = 100;
 const FAVICON_RETRY_COOLDOWN_MS = 60_000;
 const MAX_RECONNECT_DELAY_MS = 60_000;
 
+const COMMANDS = [
+  "activate-tab",
+  "close-tabs",
+  "create-group",
+  "add-to-group",
+  "move-tabs",
+  "ungroup-tabs",
+  "update-group",
+  "update-tabs"
+];
+
+const GROUP_COLORS = new Set([
+  "grey",
+  "blue",
+  "red",
+  "yellow",
+  "green",
+  "pink",
+  "purple",
+  "cyan",
+  "orange"
+]);
+
 let nativePort = null;
 let snapshotTimer = null;
 let snapshotInFlight = false;
@@ -90,7 +113,7 @@ function sendProducerHello(port) {
       extensionVersion: EXTENSION_VERSION
     },
     publish: ["tabs-snapshot", "tab-preview", "tab-favicon"],
-    commands: ["activate-tab"]
+    commands: COMMANDS
   });
 }
 
@@ -488,7 +511,7 @@ function warnMissingRequestId(command) {
   );
 }
 
-function replyCommandResult(port, command, ok, error) {
+function replyCommandResult(port, command, ok, result, error) {
   if (typeof command.requestId !== "string" || command.requestId === "") {
     warnMissingRequestId(command);
     return;
@@ -498,14 +521,17 @@ function replyCommandResult(port, command, ok, error) {
     const response = {
       type: "command-result",
       requestId: command.requestId,
-      command: "activate-tab",
+      command: command.type,
       sourceId,
       ok
     };
     if (ok) {
-      response.result = {};
+      response.result = result ?? {};
     } else {
-      response.error = error;
+      response.error = error ?? commandFailure("The command failed.");
+      if (result !== undefined) {
+        response.result = result;
+      }
     }
     port.postMessage(response);
   } catch (postError) {
@@ -513,23 +539,684 @@ function replyCommandResult(port, command, ok, error) {
   }
 }
 
-async function activateTab(port, command) {
-  const tabId = command.tabId;
+function commandFailure(message) {
+  return { code: "command-failed", message, retryable: false };
+}
+
+function invalidMessage(message) {
+  return { code: "invalid-message", message, retryable: false };
+}
+
+function preconditionFailed(message) {
+  return { code: "precondition-failed", message, retryable: false };
+}
+
+function staleWindow(message) {
+  return { code: "stale-window", message, retryable: false };
+}
+
+function chromeError(error) {
+  const message = error instanceof Error ? error.message : String(error);
+  if (/no tab with id/i.test(message)) {
+    return { code: "tab-not-found", message, retryable: false };
+  }
+  if (/no group with id/i.test(message)) {
+    return { code: "group-not-found", message, retryable: false };
+  }
+  return commandFailure(message);
+}
+
+function validateTabIds(command) {
+  const tabIds = command.tabIds;
+  if (
+    !Array.isArray(tabIds)
+    || tabIds.length === 0
+    || !tabIds.every(Number.isInteger)
+  ) {
+    return invalidMessage("\"tabIds\" must be a non-empty array of tab ids.");
+  }
+  if (new Set(tabIds).size !== tabIds.length) {
+    return invalidMessage("\"tabIds\" must not repeat a tab id.");
+  }
+  return null;
+}
+
+function normalizeGroupId(groupId) {
+  return Number.isInteger(groupId) && groupId !== -1 ? groupId : null;
+}
+
+function observedTab(tab) {
+  return {
+    windowId: tab.windowId,
+    index: tab.index,
+    groupId: normalizeGroupId(tab.groupId),
+    pinned: tab.pinned === true
+  };
+}
+
+/// Rolls per-tab items into one command outcome. `result` carries every item,
+/// in request order; the top-level error is the shared failure or
+/// `partial-failure` when only some items failed.
+function itemsOutcome(items, result = {}) {
+  const failed = items.filter((item) => !item.ok);
+  const value = { ...result, tabs: items };
+  if (failed.length === 0) {
+    return { ok: true, result: value };
+  }
+  const error = failed.length === items.length
+    ? failed[0].error
+    : {
+        code: "partial-failure",
+        message: `${failed.length} of ${items.length} tabs failed.`,
+        retryable: false
+      };
+  return { ok: false, result: value, error };
+}
+
+async function executeActivateTab(command) {
+  if (!Number.isInteger(command.tabId)) {
+    return {
+      ok: false,
+      error: invalidMessage("\"tabId\" must be a tab id.")
+    };
+  }
+
   try {
-    const tab = await chrome.tabs.get(tabId);
+    const tab = await chrome.tabs.get(command.tabId);
     await chrome.windows.update(tab.windowId, { focused: true });
-    await chrome.tabs.update(tabId, { active: true });
-    replyCommandResult(port, command, true);
+    await chrome.tabs.update(command.tabId, { active: true });
+    return { ok: true, result: {} };
   } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    console.error(`Nostos could not activate tab ${tabId}.`, error);
-    replyCommandResult(port, command, false, {
-      code: /no tab with id/i.test(message) ? "tab-not-found" : "command-failed",
-      message,
-      retryable: false
-    });
+    console.error(`Nostos could not activate tab ${command.tabId}.`, error);
+    return { ok: false, error: chromeError(error) };
   }
 }
+
+async function executeCloseTabs(command) {
+  const validation = validateTabIds(command);
+  if (validation) {
+    return { ok: false, error: validation };
+  }
+
+  const items = [];
+  for (const tabId of command.tabIds) {
+    try {
+      await chrome.tabs.remove(tabId);
+      items.push({ tabId, ok: true });
+    } catch (error) {
+      items.push({ tabId, ok: false, error: chromeError(error) });
+    }
+  }
+  return itemsOutcome(items);
+}
+
+async function executeUngroupTabs(command) {
+  const validation = validateTabIds(command);
+  if (validation) {
+    return { ok: false, error: validation };
+  }
+
+  const items = [];
+  for (const tabId of command.tabIds) {
+    try {
+      const tab = await chrome.tabs.get(tabId);
+      if (normalizeGroupId(tab.groupId) === null) {
+        items.push({ tabId, ok: true, changed: false, groupId: null });
+        continue;
+      }
+      await chrome.tabs.ungroup(tabId);
+      const finalTab = await chrome.tabs.get(tabId);
+      if (normalizeGroupId(finalTab.groupId) !== null) {
+        items.push({
+          tabId,
+          ok: false,
+          error: commandFailure(`Tab ${tabId} did not leave its group.`)
+        });
+        continue;
+      }
+      items.push({ tabId, ok: true, changed: true, groupId: null });
+    } catch (error) {
+      items.push({ tabId, ok: false, error: chromeError(error) });
+    }
+  }
+  return itemsOutcome(items);
+}
+
+async function executeUpdateTabs(command) {
+  const validation = validateTabIds(command);
+  if (validation) {
+    return { ok: false, error: validation };
+  }
+
+  const changes = command.changes;
+  if (
+    changes === null
+    || typeof changes !== "object"
+    || (changes.pinned === undefined && changes.muted === undefined)
+  ) {
+    return {
+      ok: false,
+      error: invalidMessage(
+        "\"changes\" must request \"pinned\" or \"muted\"."
+      )
+    };
+  }
+  if (changes.pinned !== undefined && typeof changes.pinned !== "boolean") {
+    return {
+      ok: false,
+      error: invalidMessage("\"changes.pinned\" must be a boolean.")
+    };
+  }
+  if (changes.muted !== undefined && typeof changes.muted !== "boolean") {
+    return {
+      ok: false,
+      error: invalidMessage("\"changes.muted\" must be a boolean.")
+    };
+  }
+
+  const items = [];
+  for (const tabId of command.tabIds) {
+    try {
+      let tab = await chrome.tabs.get(tabId);
+      let changed = false;
+      if (changes.pinned !== undefined && tab.pinned !== changes.pinned) {
+        if (changes.pinned && normalizeGroupId(tab.groupId) !== null) {
+          items.push({
+            tabId,
+            ok: false,
+            error: preconditionFailed(
+              `Tab ${tabId} is in a group; ungroup it before pinning.`
+            )
+          });
+          continue;
+        }
+        await chrome.tabs.update(tabId, { pinned: changes.pinned });
+        changed = true;
+        tab = await chrome.tabs.get(tabId);
+      }
+      if (
+        changes.muted !== undefined
+        && (tab.mutedInfo?.muted === true) !== changes.muted
+      ) {
+        await chrome.tabs.update(tabId, { muted: changes.muted });
+        changed = true;
+      }
+
+      const finalTab = await chrome.tabs.get(tabId);
+      const pinnedMatches =
+        changes.pinned === undefined || finalTab.pinned === changes.pinned;
+      const mutedMatches =
+        changes.muted === undefined
+        || (finalTab.mutedInfo?.muted === true) === changes.muted;
+      if (pinnedMatches && mutedMatches) {
+        items.push({ tabId, ok: true, changed });
+      } else {
+        items.push({
+          tabId,
+          ok: false,
+          error: commandFailure(`Tab ${tabId} did not reach the requested state.`)
+        });
+      }
+    } catch (error) {
+      items.push({ tabId, ok: false, error: chromeError(error) });
+    }
+  }
+  return itemsOutcome(items);
+}
+
+async function executeCreateGroup(command) {
+  const validation = validateTabIds(command);
+  if (validation) {
+    return { ok: false, error: validation };
+  }
+  if (typeof command.title !== "string") {
+    return {
+      ok: false,
+      error: invalidMessage("\"title\" must be a string.")
+    };
+  }
+  if (command.color !== undefined && !GROUP_COLORS.has(command.color)) {
+    return {
+      ok: false,
+      error: invalidMessage(`Unknown group color \"${command.color}\".`)
+    };
+  }
+  if (
+    command.windowPolicy !== undefined
+    && command.windowPolicy !== "per-window"
+  ) {
+    return {
+      ok: false,
+      error: invalidMessage(
+        "The only supported \"windowPolicy\" is \"per-window\"."
+      )
+    };
+  }
+
+  const tabsByWindow = new Map();
+  for (const tabId of command.tabIds) {
+    let tab;
+    try {
+      tab = await chrome.tabs.get(tabId);
+    } catch (error) {
+      return { ok: false, error: chromeError(error) };
+    }
+    if (tab.pinned) {
+      return {
+        ok: false,
+        error: preconditionFailed(
+          `Tab ${tabId} is pinned; unpin it before grouping.`
+        )
+      };
+    }
+    if (!tabsByWindow.has(tab.windowId)) {
+      tabsByWindow.set(tab.windowId, []);
+    }
+    tabsByWindow.get(tab.windowId).push(tabId);
+  }
+
+  const groups = [];
+  for (const [windowId, tabIds] of tabsByWindow) {
+    try {
+      const groupId = await chrome.tabs.group({
+        tabIds,
+        createProperties: { windowId }
+      });
+      const groupChanges = { title: command.title };
+      if (command.color !== undefined) {
+        groupChanges.color = command.color;
+      }
+      await chrome.tabGroups.update(groupId, groupChanges);
+      groups.push({ groupId, windowId, tabIds, ok: true });
+    } catch (error) {
+      groups.push({ windowId, tabIds, ok: false, error: chromeError(error) });
+    }
+  }
+
+  const failed = groups.filter((group) => !group.ok);
+  if (failed.length === 0) {
+    return { ok: true, result: { groups } };
+  }
+  const error = failed.length === groups.length
+    ? failed[0].error
+    : {
+        code: "partial-failure",
+        message: `${failed.length} of ${groups.length} windows failed.`,
+        retryable: false
+      };
+  return { ok: false, result: { groups }, error };
+}
+
+async function executeAddToGroup(command) {
+  if (!Number.isInteger(command.groupId)) {
+    return {
+      ok: false,
+      error: invalidMessage("\"groupId\" must be a group id.")
+    };
+  }
+  if (!Number.isInteger(command.expectedWindowId)) {
+    return {
+      ok: false,
+      error: invalidMessage("\"expectedWindowId\" must be a window id.")
+    };
+  }
+  const validation = validateTabIds(command);
+  if (validation) {
+    return { ok: false, error: validation };
+  }
+
+  let group;
+  try {
+    group = await chrome.tabGroups.get(command.groupId);
+  } catch (error) {
+    return { ok: false, error: chromeError(error) };
+  }
+  if (group.windowId !== command.expectedWindowId) {
+    return {
+      ok: false,
+      error: staleWindow(
+        `Group ${command.groupId} is in window ${group.windowId}, not ${command.expectedWindowId}.`
+      )
+    };
+  }
+
+  const itemsById = new Map();
+  const joinIds = [];
+  for (const tabId of command.tabIds) {
+    try {
+      const tab = await chrome.tabs.get(tabId);
+      if (tab.windowId !== command.expectedWindowId) {
+        itemsById.set(tabId, {
+          tabId,
+          ok: false,
+          error: staleWindow(
+            `Tab ${tabId} is in window ${tab.windowId}, not ${command.expectedWindowId}.`
+          )
+        });
+        continue;
+      }
+      if (tab.pinned) {
+        itemsById.set(tabId, {
+          tabId,
+          ok: false,
+          error: preconditionFailed(
+            `Tab ${tabId} is pinned; unpin it before grouping.`
+          )
+        });
+        continue;
+      }
+      if (tab.groupId === command.groupId) {
+        itemsById.set(tabId, {
+          tabId,
+          ok: true,
+          changed: false,
+          groupId: command.groupId
+        });
+        continue;
+      }
+      joinIds.push(tabId);
+    } catch (error) {
+      itemsById.set(tabId, { tabId, ok: false, error: chromeError(error) });
+    }
+  }
+
+  if (joinIds.length > 0) {
+    try {
+      await chrome.tabs.group({ tabIds: joinIds, groupId: command.groupId });
+    } catch (error) {
+      const failure = chromeError(error);
+      for (const tabId of joinIds) {
+        itemsById.set(tabId, { tabId, ok: false, error: failure });
+      }
+    }
+  }
+
+  for (const tabId of command.tabIds) {
+    if (itemsById.has(tabId)) {
+      continue;
+    }
+    try {
+      const tab = await chrome.tabs.get(tabId);
+      if (tab.groupId === command.groupId) {
+        itemsById.set(tabId, {
+          tabId,
+          ok: true,
+          changed: true,
+          groupId: command.groupId
+        });
+      } else {
+        itemsById.set(tabId, {
+          tabId,
+          ok: false,
+          error: commandFailure(
+            `Tab ${tabId} did not join group ${command.groupId}.`
+          )
+        });
+      }
+    } catch (error) {
+      itemsById.set(tabId, { tabId, ok: false, error: chromeError(error) });
+    }
+  }
+
+  const items = command.tabIds.map((tabId) => itemsById.get(tabId));
+  return itemsOutcome(items, { groupId: command.groupId });
+}
+
+async function executeUpdateGroup(command) {
+  if (!Number.isInteger(command.groupId)) {
+    return {
+      ok: false,
+      error: invalidMessage("\"groupId\" must be a group id.")
+    };
+  }
+  if (!Number.isInteger(command.expectedWindowId)) {
+    return {
+      ok: false,
+      error: invalidMessage("\"expectedWindowId\" must be a window id.")
+    };
+  }
+
+  const changes = command.changes;
+  if (changes === null || typeof changes !== "object") {
+    return {
+      ok: false,
+      error: invalidMessage("\"changes\" must be an object.")
+    };
+  }
+  const update = {};
+  if (changes.title !== undefined) {
+    if (typeof changes.title !== "string") {
+      return {
+        ok: false,
+        error: invalidMessage("\"changes.title\" must be a string.")
+      };
+    }
+    update.title = changes.title;
+  }
+  if (changes.color !== undefined) {
+    if (!GROUP_COLORS.has(changes.color)) {
+      return {
+        ok: false,
+        error: invalidMessage(`Unknown group color \"${changes.color}\".`)
+      };
+    }
+    update.color = changes.color;
+  }
+  if (changes.collapsed !== undefined) {
+    if (typeof changes.collapsed !== "boolean") {
+      return {
+        ok: false,
+        error: invalidMessage("\"changes.collapsed\" must be a boolean.")
+      };
+    }
+    update.collapsed = changes.collapsed;
+  }
+  if (Object.keys(update).length === 0) {
+    return {
+      ok: false,
+      error: invalidMessage(
+        "\"changes\" must request \"title\", \"color\", or \"collapsed\"."
+      )
+    };
+  }
+
+  let group;
+  try {
+    group = await chrome.tabGroups.get(command.groupId);
+  } catch (error) {
+    return { ok: false, error: chromeError(error) };
+  }
+  if (group.windowId !== command.expectedWindowId) {
+    return {
+      ok: false,
+      error: staleWindow(
+        `Group ${command.groupId} is in window ${group.windowId}, not ${command.expectedWindowId}.`
+      )
+    };
+  }
+
+  try {
+    await chrome.tabGroups.update(command.groupId, update);
+    return { ok: true, result: {} };
+  } catch (error) {
+    return { ok: false, error: chromeError(error) };
+  }
+}
+
+async function executeMoveTabs(command) {
+  const validation = validateTabIds(command);
+  if (validation) {
+    return { ok: false, error: validation };
+  }
+  const destination = command.destination ?? {};
+  if (destination === null || typeof destination !== "object") {
+    return {
+      ok: false,
+      error: invalidMessage("\"destination\" must be an object.")
+    };
+  }
+  if (
+    destination.windowId !== undefined
+    && !Number.isInteger(destination.windowId)
+  ) {
+    return {
+      ok: false,
+      error: invalidMessage("\"destination.windowId\" must be a window id.")
+    };
+  }
+  if (
+    destination.index !== undefined
+    && (!Number.isInteger(destination.index) || destination.index < -1)
+  ) {
+    return {
+      ok: false,
+      error: invalidMessage(
+        "\"destination.index\" must be -1 or greater."
+      )
+    };
+  }
+
+  const itemsById = new Map();
+  const tabs = [];
+  for (const tabId of command.tabIds) {
+    try {
+      const tab = await chrome.tabs.get(tabId);
+      tabs.push(tab);
+      itemsById.set(tabId, { tabId, ok: true });
+    } catch (error) {
+      itemsById.set(tabId, { tabId, ok: false, error: chromeError(error) });
+    }
+  }
+  if (tabs.length === 0) {
+    return itemsOutcome(command.tabIds.map((tabId) => itemsById.get(tabId)));
+  }
+
+  const windowId = destination.windowId ?? tabs[0].windowId;
+  const index = destination.index ?? -1;
+
+  let destinationTabs;
+  try {
+    await chrome.windows.get(windowId);
+    destinationTabs = await chrome.tabs.query({ windowId });
+  } catch (error) {
+    return {
+      ok: false,
+      error: staleWindow(`Window ${windowId} is not open.`)
+    };
+  }
+
+  const pinnedStates = new Set(tabs.map((tab) => tab.pinned === true));
+  if (pinnedStates.size > 1) {
+    return {
+      ok: false,
+      error: preconditionFailed(
+        "A move batch cannot mix pinned and unpinned tabs."
+      )
+    };
+  }
+
+  const targetIds = new Set(tabs.map((tab) => tab.id));
+  for (const tab of tabs) {
+    if (normalizeGroupId(tab.groupId) === null) {
+      continue;
+    }
+    if (tab.windowId !== windowId) {
+      itemsById.set(tab.id, {
+        tabId: tab.id,
+        ok: false,
+        error: preconditionFailed(
+          `Tab ${tab.id} is in a group; ungroup it before moving it across windows.`
+        )
+      });
+      continue;
+    }
+    const members = destinationTabs.filter(
+      (candidate) => candidate.groupId === tab.groupId
+    );
+    if (!members.every((member) => targetIds.has(member.id))) {
+      itemsById.set(tab.id, {
+        tabId: tab.id,
+        ok: false,
+        error: preconditionFailed(
+          `Moving tab ${tab.id} alone would leave its group; move the whole group.`
+        )
+      });
+    }
+  }
+
+  const ungrouped = tabs.filter(
+    (tab) =>
+      normalizeGroupId(tab.groupId) === null
+      && itemsById.get(tab.id).ok
+  );
+  if (ungrouped.length > 0 && index !== -1) {
+    const stationary = destinationTabs
+      .filter((tab) => !targetIds.has(tab.id))
+      .sort((left, right) => left.index - right.index);
+    const movedBefore = destinationTabs.filter(
+      (tab) => targetIds.has(tab.id) && tab.index < index
+    ).length;
+    const insertion = Math.max(
+      0,
+      Math.min(stationary.length, index - movedBefore)
+    );
+    const before = stationary[insertion - 1];
+    const after = stationary[insertion];
+    if (
+      before !== undefined
+      && after !== undefined
+      && before.groupId !== -1
+      && before.groupId === after.groupId
+    ) {
+      for (const tab of ungrouped) {
+        itemsById.set(tab.id, {
+          tabId: tab.id,
+          ok: false,
+          error: preconditionFailed(
+            `Moving ungrouped tab ${tab.id} to index ${index} would join group ${before.groupId}; target the group's edge instead.`
+          )
+        });
+      }
+    }
+  }
+
+  const moveIds = command.tabIds.filter((tabId) => itemsById.get(tabId).ok);
+  if (moveIds.length > 0) {
+    try {
+      await chrome.tabs.move(moveIds, { windowId, index });
+    } catch (error) {
+      const failure = chromeError(error);
+      for (const tabId of moveIds) {
+        itemsById.set(tabId, { tabId, ok: false, error: failure });
+      }
+    }
+  }
+
+  for (const tabId of moveIds) {
+    if (!itemsById.get(tabId).ok) {
+      continue;
+    }
+    try {
+      const tab = await chrome.tabs.get(tabId);
+      itemsById.set(tabId, { tabId, ok: true, observed: observedTab(tab) });
+    } catch (error) {
+      itemsById.set(tabId, { tabId, ok: false, error: chromeError(error) });
+    }
+  }
+
+  return itemsOutcome(command.tabIds.map((tabId) => itemsById.get(tabId)));
+}
+
+const commandHandlers = {
+  "activate-tab": executeActivateTab,
+  "close-tabs": executeCloseTabs,
+  "create-group": executeCreateGroup,
+  "add-to-group": executeAddToGroup,
+  "move-tabs": executeMoveTabs,
+  "ungroup-tabs": executeUngroupTabs,
+  "update-group": executeUpdateGroup,
+  "update-tabs": executeUpdateTabs
+};
 
 async function processCommandQueue() {
   if (commandProcessing) {
@@ -540,7 +1227,32 @@ async function processCommandQueue() {
     while (commandQueue.length > 0) {
       const entry = commandQueue.shift();
       try {
-        await activateTab(entry.port, entry.command);
+        const handler = commandHandlers[entry.command.type];
+        const outcome = await handler(entry.command);
+        replyCommandResult(
+          entry.port,
+          entry.command,
+          outcome.ok,
+          outcome.result,
+          outcome.error
+        );
+        if (outcome.ok && entry.command.type !== "activate-tab") {
+          scheduleSnapshot();
+        }
+      } catch (error) {
+        console.error(
+          `Nostos could not run command ${entry.command.type}.`,
+          error
+        );
+        replyCommandResult(
+          entry.port,
+          entry.command,
+          false,
+          undefined,
+          commandFailure(
+            error instanceof Error ? error.message : String(error)
+          )
+        );
       } finally {
         pendingCommandCount -= 1;
       }
@@ -550,9 +1262,9 @@ async function processCommandQueue() {
   }
 }
 
-function queueActivateTab(port, command) {
+function queueCommand(port, command) {
   if (pendingCommandCount >= MAX_IN_FLIGHT_COMMANDS) {
-    replyCommandResult(port, command, false, {
+    replyCommandResult(port, command, false, undefined, {
       code: "too-many-commands",
       message: "Too many commands are already in flight.",
       retryable: true
@@ -602,7 +1314,7 @@ function handleNativeMessage(port, message) {
     return;
   }
 
-  if (message?.type !== "activate-tab" || !Number.isInteger(message.tabId)) {
+  if (typeof message?.type !== "string" || !commandHandlers[message.type]) {
     return;
   }
 
@@ -611,7 +1323,7 @@ function handleNativeMessage(port, message) {
     return;
   }
 
-  queueActivateTab(port, message);
+  queueCommand(port, message);
 }
 
 function scheduleReconnect() {

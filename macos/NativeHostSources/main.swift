@@ -135,6 +135,7 @@ private final class NativeMessagingBridge {
     private let toChrome = OutputQueue()
     private let toApp = OutputQueue()
     private var source: [String: Any]?
+    private var extensionCommands: [String]?
     private var producerAnnounced = false
     private var extensionHelloSeen = false
 
@@ -398,6 +399,7 @@ private final class NativeMessagingBridge {
 
         extensionHelloSeen = true
         self.source = source
+        extensionCommands = message["commands"] as? [String]
         announceProducer()
         enqueueToChrome(
             jsonData([
@@ -442,7 +444,16 @@ private final class NativeMessagingBridge {
             ],
             "source": source,
             "publish": ["tabs-snapshot", "tab-preview", "tab-favicon"],
-            "commands": ["activate-tab"]
+            "commands": extensionCommands ?? [
+                "activate-tab",
+                "close-tabs",
+                "create-group",
+                "add-to-group",
+                "move-tabs",
+                "ungroup-tabs",
+                "update-group",
+                "update-tabs"
+            ]
         ]
         if let payload = try? JSONSerialization.data(withJSONObject: hello) {
             try? toApp.enqueue(payload, urgent: true)

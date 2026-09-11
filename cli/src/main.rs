@@ -7,20 +7,46 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use bridge::{Bridge, ConnectedSnapshot};
-use protocol::{TabGroup, TabSummary};
+use serde_json::{json, Value};
+
+use bridge::{Bridge, CommandOutcome, ConnectedSnapshot};
+use protocol::{ProtocolError, TabGroup, TabSummary};
 
 const DEFAULT_TIMEOUT_MS: u64 = 3000;
+
+const GROUP_COLORS: [&str; 9] = [
+    "grey", "blue", "red", "yellow", "green", "pink", "purple", "cyan", "orange",
+];
 
 const HELP: &str = r#"Nostos tab switcher
 
 Usage:
   nostos list [--mru] [--json]
   nostos switch <selector> [--mru] [--id]
+  nostos close <selector>...
+  nostos move <selector>... [--window <id>] [--index <n>]
+  nostos group <name> <selector>... [--color <color>]
+  nostos group --add <name|id> <selector>...
+  nostos update-group <name|id> [--title <t>] [--color <c>] [--collapsed]
+  nostos ungroup <selector>...
+  nostos pin <selector>...
+  nostos unpin <selector>...
+  nostos mute <selector>...
+  nostos unmute <selector>...
+  nostos groups [--json]
 
 Commands:
   list                 List open tabs grouped by window in sidebar order
   switch <selector>    Activate a tab
+  close                Close tabs
+  move                 Move tabs within or across windows
+  group <name>         Create a group from the selected tabs
+  group --add          Add tabs to an existing group
+  update-group         Change a group's title, color, or collapsed state
+  ungroup              Remove tabs from their groups
+  pin / unpin          Pin or unpin tabs
+  mute / unmute        Mute or unmute tabs
+  groups               List open tab groups
 
 Selectors:
   2                    Tab numbered 2 in "nostos list" output
@@ -29,8 +55,15 @@ Selectors:
 
 Options:
   --mru                Use most-recently-used order instead of sidebar order
-  --json               Print the full snapshot as JSON (list only)
+  --json               Print the command result as JSON
   --id                 Treat the selector as a tab id
+  --window <id>        Destination window for "move"
+  --index <n>          Destination index for "move"
+  --color <color>      Group color: grey, blue, red, yellow, green, pink,
+                       purple, cyan, orange
+  --add                Add to an existing group instead of creating one
+  --title <title>      New group title for "update-group"
+  --collapsed          Collapse the group with "update-group"
   -h, --help           Show this help
 "#;
 
@@ -53,13 +86,63 @@ impl std::error::Error for CliError {}
 
 pub type Result<T> = std::result::Result<T, CliError>;
 
+enum TabChange {
+    Pin,
+    Unpin,
+    Mute,
+    Unmute,
+}
+
 enum Command {
     Help,
-    List { json: bool, mru: bool },
+    List {
+        json: bool,
+        mru: bool,
+    },
     Switch {
         selector: String,
         force_id: bool,
         mru: bool,
+    },
+    Close {
+        selectors: Vec<String>,
+        json: bool,
+    },
+    Move {
+        selectors: Vec<String>,
+        window: Option<i64>,
+        index: Option<i64>,
+        json: bool,
+    },
+    Group {
+        title: String,
+        selectors: Vec<String>,
+        color: Option<String>,
+        json: bool,
+    },
+    GroupAdd {
+        group: String,
+        selectors: Vec<String>,
+        json: bool,
+    },
+    Ungroup {
+        selectors: Vec<String>,
+        json: bool,
+    },
+    UpdateGroup {
+        group: String,
+        title: Option<String>,
+        color: Option<String>,
+        collapsed: bool,
+        json: bool,
+    },
+    UpdateTabs {
+        selectors: Vec<String>,
+        change: TabChange,
+        json: bool,
+    },
+    Groups {
+        json: bool,
     },
 }
 
@@ -83,18 +166,55 @@ fn write_stdout(output: &str) -> Result<()> {
     }
 }
 
+fn write_stderr(output: &str) -> Result<()> {
+    let mut stderr = std::io::stderr().lock();
+    stderr.write_all(output.as_bytes()).map_err(|error| {
+        CliError::new(format!("Could not write output: {error}"))
+    })
+}
+
 fn run() -> Result<()> {
     let args: Vec<String> = env::args().skip(1).collect();
     match parse_args(&args)? {
-        Command::Help => {
-            write_stdout(HELP)
-        }
+        Command::Help => write_stdout(HELP),
         Command::List { json, mru } => run_list(json, mru),
         Command::Switch {
             selector,
             force_id,
             mru,
         } => run_switch(&selector, force_id, mru),
+        Command::Close { selectors, json } => run_close(&selectors, json),
+        Command::Move {
+            selectors,
+            window,
+            index,
+            json,
+        } => run_move(&selectors, window, index, json),
+        Command::Group {
+            title,
+            selectors,
+            color,
+            json,
+        } => run_group(&title, &selectors, color.as_deref(), json),
+        Command::GroupAdd {
+            group,
+            selectors,
+            json,
+        } => run_group_add(&group, &selectors, json),
+        Command::Ungroup { selectors, json } => run_ungroup(&selectors, json),
+        Command::UpdateGroup {
+            group,
+            title,
+            color,
+            collapsed,
+            json,
+        } => run_update_group(&group, title.as_deref(), color.as_deref(), collapsed, json),
+        Command::UpdateTabs {
+            selectors,
+            change,
+            json,
+        } => run_update_tabs(&selectors, change, json),
+        Command::Groups { json } => run_groups(json),
     }
 }
 
@@ -106,59 +226,323 @@ fn parse_args(args: &[String]) -> Result<Command> {
         });
     };
 
-    if first == "help" || first == "-h" || first == "--help" {
+    if first == "help"
+        || first == "-h"
+        || first == "--help"
+        || args[1..].iter().any(|arg| arg == "-h" || arg == "--help")
+    {
         return Ok(Command::Help);
     }
 
-    if first == "list" {
-        let mut json = false;
-        let mut mru = false;
-        for arg in &args[1..] {
-            match arg.as_str() {
-                "--json" => json = true,
-                "--mru" => mru = true,
-                "-h" | "--help" => return Ok(Command::Help),
-                _ => {
-                    return Err(CliError::new(format!(
-                        "Unknown option for \"list\": {arg}"
-                    )));
-                }
+    let rest = &args[1..];
+    match first.as_str() {
+        "list" => parse_list(rest),
+        "switch" => parse_switch(rest),
+        "close" => parse_tab_command("close", rest, |selectors, json| {
+            Command::Close { selectors, json }
+        }),
+        "ungroup" => parse_tab_command("ungroup", rest, |selectors, json| {
+            Command::Ungroup { selectors, json }
+        }),
+        "pin" => parse_tab_command("pin", rest, |selectors, json| Command::UpdateTabs {
+            selectors,
+            change: TabChange::Pin,
+            json,
+        }),
+        "unpin" => parse_tab_command("unpin", rest, |selectors, json| Command::UpdateTabs {
+            selectors,
+            change: TabChange::Unpin,
+            json,
+        }),
+        "mute" => parse_tab_command("mute", rest, |selectors, json| Command::UpdateTabs {
+            selectors,
+            change: TabChange::Mute,
+            json,
+        }),
+        "unmute" => parse_tab_command("unmute", rest, |selectors, json| Command::UpdateTabs {
+            selectors,
+            change: TabChange::Unmute,
+            json,
+        }),
+        "move" => parse_move(rest),
+        "group" => parse_group(rest),
+        "update-group" => parse_update_group(rest),
+        "groups" => parse_groups(rest),
+        _ => Err(CliError::new(format!(
+            "Unknown command: {first}. Run \"nostos --help\" for usage."
+        ))),
+    }
+}
+
+fn parse_list(args: &[String]) -> Result<Command> {
+    let mut json = false;
+    let mut mru = false;
+    for arg in args {
+        match arg.as_str() {
+            "--json" => json = true,
+            "--mru" => mru = true,
+            _ => {
+                return Err(CliError::new(format!(
+                    "Unknown option for \"list\": {arg}"
+                )));
             }
         }
-        return Ok(Command::List { json, mru });
+    }
+    Ok(Command::List { json, mru })
+}
+
+fn parse_switch(args: &[String]) -> Result<Command> {
+    let mut force_id = false;
+    let mut mru = false;
+    let mut selectors: Vec<String> = Vec::new();
+    for arg in args {
+        match arg.as_str() {
+            "--id" => force_id = true,
+            "--mru" => mru = true,
+            _ if arg.starts_with('-') => {
+                return Err(CliError::new(format!(
+                    "Unknown option for \"switch\": {arg}"
+                )));
+            }
+            _ => selectors.push(arg.clone()),
+        }
+    }
+    if selectors.len() != 1 {
+        return Err(CliError::new(
+            "\"switch\" needs exactly one tab selector. Run \"nostos --help\" for usage.",
+        ));
+    }
+    Ok(Command::Switch {
+        selector: selectors.remove(0),
+        force_id,
+        mru,
+    })
+}
+
+fn parse_tab_command(
+    name: &str,
+    args: &[String],
+    make: impl FnOnce(Vec<String>, bool) -> Command,
+) -> Result<Command> {
+    let mut json = false;
+    let mut selectors: Vec<String> = Vec::new();
+    for arg in args {
+        match arg.as_str() {
+            "--json" => json = true,
+            _ if arg.starts_with('-') => {
+                return Err(CliError::new(format!(
+                    "Unknown option for \"{name}\": {arg}"
+                )));
+            }
+            _ => selectors.push(arg.clone()),
+        }
+    }
+    if selectors.is_empty() {
+        return Err(CliError::new(format!(
+            "\"{name}\" needs at least one tab selector."
+        )));
+    }
+    Ok(make(selectors, json))
+}
+
+fn parse_move(args: &[String]) -> Result<Command> {
+    let mut json = false;
+    let mut window = None;
+    let mut index = None;
+    let mut selectors: Vec<String> = Vec::new();
+    let mut position = 0;
+    while position < args.len() {
+        match args[position].as_str() {
+            "--json" => json = true,
+            "--window" => {
+                let value = flag_value(args, &mut position, "--window")?;
+                window = Some(parse_number(&value, "--window")?);
+            }
+            "--index" => {
+                let value = flag_value(args, &mut position, "--index")?;
+                let parsed = parse_number(&value, "--index")?;
+                if parsed < -1 {
+                    return Err(CliError::new(
+                        "\"--index\" must be -1 or greater.",
+                    ));
+                }
+                index = Some(parsed);
+            }
+            arg if arg.starts_with('-') => {
+                return Err(CliError::new(format!(
+                    "Unknown option for \"move\": {arg}"
+                )));
+            }
+            arg => selectors.push(arg.to_string()),
+        }
+        position += 1;
+    }
+    if selectors.is_empty() {
+        return Err(CliError::new(
+            "\"move\" needs at least one tab selector.",
+        ));
+    }
+    if window.is_none() && index.is_none() {
+        return Err(CliError::new(
+            "\"move\" needs --window, --index, or both.",
+        ));
+    }
+    Ok(Command::Move {
+        selectors,
+        window,
+        index,
+        json,
+    })
+}
+
+fn parse_group(args: &[String]) -> Result<Command> {
+    let mut json = false;
+    let mut add = false;
+    let mut color = None;
+    let mut positionals: Vec<String> = Vec::new();
+    let mut position = 0;
+    while position < args.len() {
+        match args[position].as_str() {
+            "--json" => json = true,
+            "--add" => add = true,
+            "--color" => {
+                let value = flag_value(args, &mut position, "--color")?;
+                validate_color(&value)?;
+                color = Some(value);
+            }
+            arg if arg.starts_with('-') => {
+                return Err(CliError::new(format!(
+                    "Unknown option for \"group\": {arg}"
+                )));
+            }
+            arg => positionals.push(arg.to_string()),
+        }
+        position += 1;
     }
 
-    if first == "switch" {
-        let mut force_id = false;
-        let mut mru = false;
-        let mut selectors: Vec<&String> = Vec::new();
-        for arg in &args[1..] {
-            match arg.as_str() {
-                "--id" => force_id = true,
-                "--mru" => mru = true,
-                "-h" | "--help" => return Ok(Command::Help),
-                _ if arg.starts_with('-') => {
-                    return Err(CliError::new(format!(
-                        "Unknown option for \"switch\": {arg}"
-                    )));
-                }
-                _ => selectors.push(arg),
-            }
-        }
-        if selectors.len() != 1 {
+    if add {
+        if color.is_some() {
             return Err(CliError::new(
-                "\"switch\" needs exactly one tab selector. Run \"nostos --help\" for usage.",
+                "\"--color\" is only used when creating a group.",
             ));
         }
-        return Ok(Command::Switch {
-            selector: selectors[0].clone(),
-            force_id,
-            mru,
+        if positionals.len() < 2 {
+            return Err(CliError::new(
+                "\"group --add\" needs a group name or id and at least one tab selector.",
+            ));
+        }
+        let group = positionals.remove(0);
+        return Ok(Command::GroupAdd {
+            group,
+            selectors: positionals,
+            json,
         });
     }
 
+    if positionals.len() < 2 {
+        return Err(CliError::new(
+            "\"group\" needs a group name and at least one tab selector.",
+        ));
+    }
+    let title = positionals.remove(0);
+    Ok(Command::Group {
+        title,
+        selectors: positionals,
+        color,
+        json,
+    })
+}
+
+fn parse_update_group(args: &[String]) -> Result<Command> {
+    let mut json = false;
+    let mut collapsed = false;
+    let mut title = None;
+    let mut color = None;
+    let mut group = None;
+    let mut position = 0;
+    while position < args.len() {
+        match args[position].as_str() {
+            "--json" => json = true,
+            "--collapsed" => collapsed = true,
+            "--title" => {
+                title = Some(flag_value(args, &mut position, "--title")?);
+            }
+            "--color" => {
+                let value = flag_value(args, &mut position, "--color")?;
+                validate_color(&value)?;
+                color = Some(value);
+            }
+            arg if arg.starts_with('-') => {
+                return Err(CliError::new(format!(
+                    "Unknown option for \"update-group\": {arg}"
+                )));
+            }
+            arg => {
+                if group.is_some() {
+                    return Err(CliError::new(format!(
+                        "Unexpected argument for \"update-group\": {arg}"
+                    )));
+                }
+                group = Some(arg.to_string());
+            }
+        }
+        position += 1;
+    }
+
+    let Some(group) = group else {
+        return Err(CliError::new(
+            "\"update-group\" needs a group name or id.",
+        ));
+    };
+    if title.is_none() && color.is_none() && !collapsed {
+        return Err(CliError::new(
+            "\"update-group\" needs --title, --color, --collapsed, or a combination.",
+        ));
+    }
+    Ok(Command::UpdateGroup {
+        group,
+        title,
+        color,
+        collapsed,
+        json,
+    })
+}
+
+fn parse_groups(args: &[String]) -> Result<Command> {
+    let mut json = false;
+    for arg in args {
+        match arg.as_str() {
+            "--json" => json = true,
+            _ => {
+                return Err(CliError::new(format!(
+                    "Unknown option for \"groups\": {arg}"
+                )));
+            }
+        }
+    }
+    Ok(Command::Groups { json })
+}
+
+fn flag_value(args: &[String], position: &mut usize, flag: &str) -> Result<String> {
+    *position += 1;
+    args.get(*position)
+        .cloned()
+        .ok_or_else(|| CliError::new(format!("\"{flag}\" needs a value.")))
+}
+
+fn parse_number(value: &str, flag: &str) -> Result<i64> {
+    value.parse::<i64>().map_err(|_| {
+        CliError::new(format!("\"{value}\" is not a valid number for {flag}."))
+    })
+}
+
+fn validate_color(color: &str) -> Result<()> {
+    if GROUP_COLORS.contains(&color) {
+        return Ok(());
+    }
     Err(CliError::new(format!(
-        "Unknown command: {first}. Run \"nostos --help\" for usage."
+        "Unknown group color \"{color}\". Valid colors: {}.",
+        GROUP_COLORS.join(", ")
     )))
 }
 
@@ -188,7 +572,9 @@ fn run_switch(selector: &str, force_id: bool, mru: bool) -> Result<()> {
             host: display_host(&tab.url),
         }
     };
-    bridge.activate(resolved.id, timeout)?;
+    let outcome =
+        bridge.run_command("activate-tab", json!({ "tabId": resolved.id }), timeout)?;
+    ensure_command_ok(&outcome)?;
     write_stdout(&format!(
         "Switched to {} ({})\n",
         resolved.title, resolved.host
@@ -196,10 +582,483 @@ fn run_switch(selector: &str, force_id: bool, mru: bool) -> Result<()> {
     Ok(())
 }
 
+/// Connects, waits for a snapshot, and resolves every selector against
+/// sidebar order, the default output of `nostos list`. Repeated selectors for
+/// the same tab collapse into one.
+fn connect_and_resolve(selectors: &[String]) -> Result<(Bridge, Vec<SelectedTab>, Duration)> {
+    let timeout = command_timeout();
+    let mut bridge = Bridge::connect(&socket_path()?, timeout)?;
+    let selected = {
+        let snapshot = bridge.wait_for_snapshot(timeout)?;
+        resolve_selectors(snapshot, selectors)?
+    };
+    Ok((bridge, selected, timeout))
+}
+
+fn resolve_selectors(
+    snapshot: &ConnectedSnapshot,
+    selectors: &[String],
+) -> Result<Vec<SelectedTab>> {
+    let mut selected: Vec<SelectedTab> = Vec::new();
+    for selector in selectors {
+        let tab = resolve_tab(snapshot, selector, false, false)?;
+        if !selected.iter().any(|existing| existing.id == tab.id) {
+            selected.push(SelectedTab {
+                id: tab.id,
+                window_id: tab.window_id,
+            });
+        }
+    }
+    Ok(selected)
+}
+
+fn selected_ids(selected: &[SelectedTab]) -> Vec<i64> {
+    selected.iter().map(|tab| tab.id).collect()
+}
+
+fn run_close(selectors: &[String], json: bool) -> Result<()> {
+    let (mut bridge, selected, timeout) = connect_and_resolve(selectors)?;
+    let outcome = bridge.run_command(
+        "close-tabs",
+        json!({ "tabIds": selected_ids(&selected) }),
+        timeout,
+    )?;
+    print_tab_summary(&outcome, json, "Closed")?;
+    finish_command(&outcome, json)
+}
+
+fn run_ungroup(selectors: &[String], json: bool) -> Result<()> {
+    let (mut bridge, selected, timeout) = connect_and_resolve(selectors)?;
+    let outcome = bridge.run_command(
+        "ungroup-tabs",
+        json!({ "tabIds": selected_ids(&selected) }),
+        timeout,
+    )?;
+    print_tab_summary(&outcome, json, "Ungrouped")?;
+    finish_command(&outcome, json)
+}
+
+fn run_move(
+    selectors: &[String],
+    window: Option<i64>,
+    index: Option<i64>,
+    json: bool,
+) -> Result<()> {
+    let (mut bridge, selected, timeout) = connect_and_resolve(selectors)?;
+    let mut destination = serde_json::Map::new();
+    if let Some(window) = window {
+        destination.insert("windowId".to_string(), json!(window));
+    }
+    if let Some(index) = index {
+        destination.insert("index".to_string(), json!(index));
+    }
+    let outcome = bridge.run_command(
+        "move-tabs",
+        json!({
+            "tabIds": selected_ids(&selected),
+            "destination": Value::Object(destination),
+        }),
+        timeout,
+    )?;
+    print_tab_summary(&outcome, json, "Moved")?;
+    finish_command(&outcome, json)
+}
+
+fn run_group(
+    title: &str,
+    selectors: &[String],
+    color: Option<&str>,
+    json: bool,
+) -> Result<()> {
+    let (mut bridge, selected, timeout) = connect_and_resolve(selectors)?;
+    let mut fields = json!({
+        "tabIds": selected_ids(&selected),
+        "title": title,
+        "windowPolicy": "per-window",
+    });
+    if let Some(color) = color {
+        fields["color"] = json!(color);
+    }
+    let outcome = bridge.run_command("create-group", fields, timeout)?;
+    if !json {
+        let created = count_group_items(&outcome);
+        if created > 0 {
+            write_stdout(&count_message("Created", created, "group"))?;
+        }
+        write_group_failures(&outcome)?;
+    }
+    finish_command(&outcome, json)
+}
+
+fn run_group_add(group: &str, selectors: &[String], json: bool) -> Result<()> {
+    let timeout = command_timeout();
+    let mut bridge = Bridge::connect(&socket_path()?, timeout)?;
+    let (selected, resolved) = {
+        let snapshot = bridge.wait_for_snapshot(timeout)?;
+        let selected = resolve_selectors(snapshot, selectors)?;
+        let window_id = selected.first().map(|tab| tab.window_id);
+        let resolved = resolve_group(snapshot, group, window_id)?;
+        (selected, resolved)
+    };
+    if selected
+        .iter()
+        .any(|tab| tab.window_id != resolved.window_id)
+    {
+        return Err(CliError::new(format!(
+            "Group {} is in window {}; every selected tab must be in that window.",
+            resolved.id, resolved.window_id
+        )));
+    }
+    let outcome = bridge.run_command(
+        "add-to-group",
+        json!({
+            "groupId": resolved.id,
+            "expectedWindowId": resolved.window_id,
+            "tabIds": selected_ids(&selected),
+        }),
+        timeout,
+    )?;
+    if !json && outcome.parsed.ok {
+        write_stdout(&format!(
+            "Added {} to group {} ({}).\n",
+            count_phrase(selected.len(), "tab"),
+            resolved.id,
+            resolved.title
+        ))?;
+    } else if !json {
+        print_tab_summary(&outcome, json, "Added")?;
+    }
+    finish_command(&outcome, json)
+}
+
+fn run_update_group(
+    group: &str,
+    title: Option<&str>,
+    color: Option<&str>,
+    collapsed: bool,
+    json: bool,
+) -> Result<()> {
+    let timeout = command_timeout();
+    let mut bridge = Bridge::connect(&socket_path()?, timeout)?;
+    let resolved = {
+        let snapshot = bridge.wait_for_snapshot(timeout)?;
+        resolve_group(snapshot, group, None)?
+    };
+    let mut changes = serde_json::Map::new();
+    if let Some(title) = title {
+        changes.insert("title".to_string(), json!(title));
+    }
+    if let Some(color) = color {
+        changes.insert("color".to_string(), json!(color));
+    }
+    if collapsed {
+        changes.insert("collapsed".to_string(), json!(true));
+    }
+    let outcome = bridge.run_command(
+        "update-group",
+        json!({
+            "groupId": resolved.id,
+            "expectedWindowId": resolved.window_id,
+            "changes": Value::Object(changes),
+        }),
+        timeout,
+    )?;
+    if !json && outcome.parsed.ok {
+        write_stdout(&format!(
+            "Updated group {} ({}).\n",
+            resolved.id, resolved.title
+        ))?;
+    }
+    finish_command(&outcome, json)
+}
+
+fn run_update_tabs(selectors: &[String], change: TabChange, json: bool) -> Result<()> {
+    let (mut bridge, selected, timeout) = connect_and_resolve(selectors)?;
+    let (field, value, verb) = match change {
+        TabChange::Pin => ("pinned", true, "Pinned"),
+        TabChange::Unpin => ("pinned", false, "Unpinned"),
+        TabChange::Mute => ("muted", true, "Muted"),
+        TabChange::Unmute => ("muted", false, "Unmuted"),
+    };
+    let mut changes = serde_json::Map::new();
+    changes.insert(field.to_string(), json!(value));
+    let outcome = bridge.run_command(
+        "update-tabs",
+        json!({
+            "tabIds": selected_ids(&selected),
+            "changes": Value::Object(changes),
+        }),
+        timeout,
+    )?;
+    print_tab_summary(&outcome, json, verb)?;
+    finish_command(&outcome, json)
+}
+
+fn run_groups(json: bool) -> Result<()> {
+    let timeout = command_timeout();
+    let mut bridge = Bridge::connect(&socket_path()?, timeout)?;
+    let snapshot = bridge.wait_for_snapshot(timeout)?;
+    if json {
+        let entries = group_entries(snapshot);
+        let output = serde_json::to_string_pretty(&entries)
+            .map_err(|error| CliError::new(format!("Could not encode groups: {error}")))?;
+        write_stdout(&format!("{output}\n"))?;
+        return Ok(());
+    }
+
+    let mut output = String::new();
+    for group in &snapshot.parsed.groups {
+        let members = group_member_ids(snapshot, group.id);
+        let collapsed = if group.collapsed { ", collapsed" } else { "" };
+        output.push_str(&format!(
+            "{}  {} ({}, {}, window {}{})\n",
+            group.id,
+            group_display_title(group),
+            group.color,
+            count_phrase(members.len(), "tab"),
+            group.window_id,
+            collapsed
+        ));
+    }
+    write_stdout(&output)
+}
+
+fn print_tab_summary(outcome: &CommandOutcome, json: bool, verb: &str) -> Result<()> {
+    if json {
+        return Ok(());
+    }
+    let succeeded = successful_tab_count(outcome);
+    if succeeded > 0 {
+        write_stdout(&count_message(verb, succeeded, "tab"))?;
+    }
+    write_item_failures(outcome)
+}
+
+fn finish_command(outcome: &CommandOutcome, json: bool) -> Result<()> {
+    if json {
+        let output = serde_json::to_string_pretty(&outcome.raw).map_err(|error| {
+            CliError::new(format!("Could not encode the command result: {error}"))
+        })?;
+        write_stdout(&format!("{output}\n"))?;
+    }
+    ensure_command_ok(outcome)
+}
+
+fn ensure_command_ok(outcome: &CommandOutcome) -> Result<()> {
+    if outcome.parsed.ok {
+        return Ok(());
+    }
+    Err(CliError::new(match &outcome.parsed.error {
+        Some(error) => describe_protocol_error(error),
+        None => "The command failed without a detailed error.".to_string(),
+    }))
+}
+
+fn describe_protocol_error(error: &ProtocolError) -> String {
+    if error.code.is_empty() || error.message.contains(&error.code) {
+        error.message.clone()
+    } else {
+        format!("{} ({})", error.message, error.code)
+    }
+}
+
+fn result_items<'a>(outcome: &'a CommandOutcome, key: &str) -> &'a [Value] {
+    outcome
+        .raw
+        .get("result")
+        .and_then(|result| result.get(key))
+        .and_then(|items| items.as_array())
+        .map(|items| items.as_slice())
+        .unwrap_or(&[])
+}
+
+fn successful_tab_count(outcome: &CommandOutcome) -> usize {
+    result_items(outcome, "tabs")
+        .iter()
+        .filter(|item| item["ok"] == true)
+        .count()
+}
+
+fn count_group_items(outcome: &CommandOutcome) -> usize {
+    result_items(outcome, "groups")
+        .iter()
+        .filter(|item| item["ok"] == true)
+        .count()
+}
+
+fn item_error(item: &Value) -> String {
+    let error = &item["error"];
+    let message = error["message"].as_str().unwrap_or("The command failed.");
+    let code = error["code"].as_str().unwrap_or("command-failed");
+    format!("{message} ({code})")
+}
+
+fn write_item_failures(outcome: &CommandOutcome) -> Result<()> {
+    for item in result_items(outcome, "tabs") {
+        if item["ok"] == true {
+            continue;
+        }
+        let tab_id = item["tabId"]
+            .as_i64()
+            .map(|id| id.to_string())
+            .unwrap_or_else(|| "?".to_string());
+        write_stderr(&format!("nostos: tab {tab_id}: {}\n", item_error(item)))?;
+    }
+    Ok(())
+}
+
+fn write_group_failures(outcome: &CommandOutcome) -> Result<()> {
+    for item in result_items(outcome, "groups") {
+        if item["ok"] == true {
+            continue;
+        }
+        let window_id = item["windowId"]
+            .as_i64()
+            .map(|id| id.to_string())
+            .unwrap_or_else(|| "?".to_string());
+        write_stderr(&format!(
+            "nostos: window {window_id}: {}\n",
+            item_error(item)
+        ))?;
+    }
+    Ok(())
+}
+
+fn count_message(verb: &str, count: usize, noun: &str) -> String {
+    if count == 1 {
+        format!("{verb} 1 {noun}.\n")
+    } else {
+        format!("{verb} {count} {noun}s.\n")
+    }
+}
+
+fn count_phrase(count: usize, noun: &str) -> String {
+    if count == 1 {
+        format!("1 {noun}")
+    } else {
+        format!("{count} {noun}s")
+    }
+}
+
 struct ResolvedTab {
     id: i64,
     title: String,
     host: String,
+}
+
+struct SelectedTab {
+    id: i64,
+    window_id: i64,
+}
+
+struct ResolvedGroup {
+    id: i64,
+    window_id: i64,
+    title: String,
+}
+
+/// Resolves a group by numeric id first, then by a case-insensitive title
+/// substring. `window_id` scopes title matches for commands that act on tabs.
+fn resolve_group(
+    snapshot: &ConnectedSnapshot,
+    selector: &str,
+    window_id: Option<i64>,
+) -> Result<ResolvedGroup> {
+    let trimmed = selector.trim();
+    if trimmed.is_empty() {
+        return Err(CliError::new("A group selector cannot be empty."));
+    }
+
+    let in_window =
+        |group: &TabGroup| window_id.map_or(true, |window| group.window_id == window);
+
+    if let Ok(id) = trimmed.parse::<i64>() {
+        if let Some(group) = snapshot.parsed.groups.iter().find(|group| group.id == id) {
+            if !in_window(group) {
+                return Err(CliError::new(format!(
+                    "Group {id} is in window {}, not window {}.",
+                    group.window_id,
+                    window_id.unwrap_or_default()
+                )));
+            }
+            return Ok(resolved_group(group));
+        }
+    }
+
+    let needle = trimmed.to_lowercase();
+    let matches: Vec<&TabGroup> = snapshot
+        .parsed
+        .groups
+        .iter()
+        .filter(|group| in_window(group))
+        .filter(|group| group.title.to_lowercase().contains(&needle))
+        .collect();
+    if matches.is_empty() {
+        return Err(CliError::new(format!(
+            "No open group matches \"{selector}\"."
+        )));
+    }
+    if matches.len() > 1 {
+        let mut message = format!("\"{selector}\" matches {} groups:", matches.len());
+        for group in &matches {
+            message.push_str(&format!(
+                "\n  {}  {} (window {})",
+                group.id,
+                group_display_title(group),
+                group.window_id
+            ));
+        }
+        message.push_str("\nUse a group id or a narrower name.");
+        return Err(CliError::new(message));
+    }
+    Ok(resolved_group(matches[0]))
+}
+
+fn resolved_group(group: &TabGroup) -> ResolvedGroup {
+    ResolvedGroup {
+        id: group.id,
+        window_id: group.window_id,
+        title: group_display_title(group),
+    }
+}
+
+fn group_display_title(group: &TabGroup) -> String {
+    let title = clean_text(&group.title);
+    let title = title.trim();
+    if title.is_empty() {
+        "(untitled)".to_string()
+    } else {
+        title.to_string()
+    }
+}
+
+fn group_member_ids(snapshot: &ConnectedSnapshot, group_id: i64) -> Vec<i64> {
+    let mut members: Vec<&TabSummary> = snapshot
+        .parsed
+        .tabs
+        .iter()
+        .filter(|tab| tab.group_id == Some(group_id))
+        .collect();
+    members.sort_by_key(|tab| (tab.window_id, tab.index));
+    members.iter().map(|tab| tab.id).collect()
+}
+
+fn group_entries(snapshot: &ConnectedSnapshot) -> Vec<Value> {
+    let mut groups: Vec<&TabGroup> = snapshot.parsed.groups.iter().collect();
+    groups.sort_by_key(|group| (group.window_id, group.id));
+    groups
+        .iter()
+        .map(|group| {
+            json!({
+                "id": group.id,
+                "windowId": group.window_id,
+                "title": group.title,
+                "color": group.color,
+                "collapsed": group.collapsed,
+                "tabIds": group_member_ids(snapshot, group.id),
+            })
+        })
+        .collect()
 }
 
 /// The tabs in the requested order. Sidebar order is Chrome's tab strip
