@@ -4,11 +4,14 @@ const PROTOCOL_VERSION = 1;
 const MAX_IN_FLIGHT_COMMANDS = 64;
 const SNAPSHOT_DELAY_MS = 35;
 const CAPTURE_DELAY_MS = 750;
+const CAPTURE_EARLY_DELAY_MS = 200;
 const CAPTURE_MIN_INTERVAL_MS = 550;
 const PREVIEW_MAX_AGE_MS = 30_000;
 const PREVIEW_TAB_LIMIT = 20;
 const PREVIEW_QUALITY = 45;
 const FAVICON_SIZE = 32;
+const FAVICON_CONCURRENCY = 4;
+const FAVICON_FETCH_TIMEOUT_MS = 10_000;
 const MAX_FAVICON_BYTES = 128 * 1024;
 const MAX_FAVICON_CACHE_ENTRIES = 100;
 const FAVICON_RETRY_COOLDOWN_MS = 60_000;
@@ -327,8 +330,8 @@ async function processFaviconQueue() {
   faviconProcessing = true;
   try {
     while (faviconQueue.length > 0) {
-      const tab = faviconQueue.shift();
-      await ensureTabFavicon(tab);
+      const batch = faviconQueue.splice(0, FAVICON_CONCURRENCY);
+      await Promise.all(batch.map((tab) => ensureTabFavicon(tab)));
     }
   } finally {
     faviconProcessing = false;
@@ -389,7 +392,9 @@ async function ensureTabFavicon(tab) {
     const faviconUrl = new URL(chrome.runtime.getURL("/_favicon/"));
     faviconUrl.searchParams.set("pageUrl", tab.url);
     faviconUrl.searchParams.set("size", String(FAVICON_SIZE));
-    const response = await fetch(faviconUrl);
+    const response = await fetch(faviconUrl, {
+      signal: AbortSignal.timeout(FAVICON_FETCH_TIMEOUT_MS)
+    });
     if (!response.ok) {
       throw new Error(`favicon request failed with ${response.status}`);
     }
@@ -431,21 +436,28 @@ async function ensureTabFavicon(tab) {
 function hasFreshPreview(tabId) {
   const preview = previewCache.get(tabId);
   return preview !== undefined
+    && preview.provisional !== true
     && Date.now() - preview.capturedAt < PREVIEW_MAX_AGE_MS;
 }
 
-async function captureTabPreview(tabId, windowId) {
+/// Captures the visible tab in two phases: an early frame shortly after the
+/// tab becomes active, so briefly visited tabs still get a preview, and a
+/// settle frame once the tab has been active for `CAPTURE_DELAY_MS`, so an
+/// early frame taken while the page was loading is replaced. A capture made
+/// while the tab is loading stays provisional, which lets a later capture
+/// replace it no matter how recently it was taken.
+async function captureTabPreview(tabId, windowId, phase, requestedAt) {
   if (hasFreshPreview(tabId)) {
     return;
   }
 
-  lastCaptureStartedAt = Date.now();
   try {
     const tabBeforeCapture = await chrome.tabs.get(tabId);
     if (!tabBeforeCapture.active || tabBeforeCapture.windowId !== windowId) {
       return;
     }
 
+    lastCaptureStartedAt = Date.now();
     const dataUrl = await chrome.tabs.captureVisibleTab(windowId, {
       format: "jpeg",
       quality: PREVIEW_QUALITY
@@ -461,22 +473,50 @@ async function captureTabPreview(tabId, windowId) {
 
     const preview = {
       dataUrl,
-      capturedAt: Date.now()
+      capturedAt: Date.now(),
+      provisional:
+        tabBeforeCapture.status === "loading"
+        || tabAfterCapture.status === "loading"
     };
     previewCache.set(tabId, preview);
     sendTabPreview(nativePort, tabId, preview);
     scheduleSnapshot();
+    if (phase === "early") {
+      scheduleTabCapture(
+        tabId,
+        windowId,
+        "settle",
+        Math.max(0, requestedAt + CAPTURE_DELAY_MS - Date.now())
+      );
+    }
   } catch (error) {
     console.warn(`Nostos could not capture tab ${tabId}.`, error);
   }
 }
 
-function scheduleTabCapture(tabId, windowId) {
+function scheduleTabCapture(
+  tabId,
+  windowId,
+  phase = "early",
+  delayMs = CAPTURE_EARLY_DELAY_MS
+) {
   if (hasFreshPreview(tabId)) {
     return;
   }
+  if (
+    phase === "early"
+    && pendingCapture?.tabId === tabId
+    && pendingCapture.phase === "settle"
+  ) {
+    return;
+  }
 
-  pendingCapture = { tabId, windowId };
+  pendingCapture = {
+    tabId,
+    windowId,
+    phase,
+    requestedAt: Date.now()
+  };
   if (captureTimer !== null) {
     clearTimeout(captureTimer);
   }
@@ -490,9 +530,14 @@ function scheduleTabCapture(tabId, windowId) {
     const capture = pendingCapture;
     pendingCapture = null;
     if (capture) {
-      void captureTabPreview(capture.tabId, capture.windowId);
+      void captureTabPreview(
+        capture.tabId,
+        capture.windowId,
+        capture.phase,
+        capture.requestedAt
+      );
     }
-  }, Math.max(CAPTURE_DELAY_MS, quotaDelay));
+  }, Math.max(delayMs, quotaDelay));
 }
 
 async function scheduleCurrentTabCapture() {
@@ -621,35 +666,53 @@ async function executeActivateTab(command) {
       error: invalidMessage("\"tabId\" must be a tab id.")
     };
   }
+  if (
+    command.windowId !== undefined
+    && !Number.isInteger(command.windowId)
+  ) {
+    return {
+      ok: false,
+      error: invalidMessage("\"windowId\" must be a window id.")
+    };
+  }
 
   const startedAt = performance.now();
   try {
-    const getStartedAt = performance.now();
-    const tab = await chrome.tabs.get(command.tabId);
-    const getMs = Math.round(performance.now() - getStartedAt);
+    let windowId = command.windowId;
+    let discarded;
+    let getMs;
+    if (windowId === undefined) {
+      const getStartedAt = performance.now();
+      const tab = await chrome.tabs.get(command.tabId);
+      getMs = Math.round(performance.now() - getStartedAt);
+      windowId = tab.windowId;
+      discarded = tab.discarded === true;
+    }
 
     const focusStartedAt = performance.now();
-    await chrome.windows.update(tab.windowId, { focused: true });
+    await chrome.windows.update(windowId, { focused: true });
     const focusMs = Math.round(performance.now() - focusStartedAt);
 
     const activateStartedAt = performance.now();
     await chrome.tabs.update(command.tabId, { active: true });
     const activateMs = Math.round(performance.now() - activateStartedAt);
 
-    return {
-      ok: true,
-      result: {
-        tabId: command.tabId,
-        windowId: tab.windowId,
-        discarded: tab.discarded === true,
-        timings: {
-          get: getMs,
-          focus: focusMs,
-          activate: activateMs,
-          total: Math.round(performance.now() - startedAt)
-        }
+    const result = {
+      tabId: command.tabId,
+      windowId,
+      timings: {
+        focus: focusMs,
+        activate: activateMs,
+        total: Math.round(performance.now() - startedAt)
       }
     };
+    if (getMs !== undefined) {
+      result.timings.get = getMs;
+    }
+    if (discarded !== undefined) {
+      result.discarded = discarded;
+    }
+    return { ok: true, result };
   } catch (error) {
     console.error(`Nostos could not activate tab ${command.tabId}.`, error);
     return { ok: false, error: chromeError(error) };
@@ -680,28 +743,55 @@ async function executeUngroupTabs(command) {
     return { ok: false, error: validation };
   }
 
-  const items = [];
-  for (const tabId of command.tabIds) {
-    try {
-      const tab = await chrome.tabs.get(tabId);
-      if (normalizeGroupId(tab.groupId) === null) {
-        items.push({ tabId, ok: true, changed: false, groupId: null });
-        continue;
-      }
-      await chrome.tabs.ungroup(tabId);
-      const finalTab = await chrome.tabs.get(tabId);
-      if (normalizeGroupId(finalTab.groupId) !== null) {
-        items.push({
-          tabId,
-          ok: false,
-          error: commandFailure(`Tab ${tabId} did not leave its group.`)
-        });
-        continue;
-      }
-      items.push({ tabId, ok: true, changed: true, groupId: null });
-    } catch (error) {
-      items.push({ tabId, ok: false, error: chromeError(error) });
+  const fetched = await Promise.allSettled(
+    command.tabIds.map((tabId) => chrome.tabs.get(tabId))
+  );
+  const items = new Array(command.tabIds.length);
+  const joined = [];
+  for (let index = 0; index < command.tabIds.length; index += 1) {
+    const tabId = command.tabIds[index];
+    const result = fetched[index];
+    if (result.status === "rejected") {
+      items[index] = { tabId, ok: false, error: chromeError(result.reason) };
+    } else if (normalizeGroupId(result.value.groupId) === null) {
+      items[index] = { tabId, ok: true, changed: false, groupId: null };
+    } else {
+      joined.push({ index, tabId });
     }
+  }
+
+  for (const { index, tabId } of joined) {
+    try {
+      await chrome.tabs.ungroup(tabId);
+    } catch (error) {
+      items[index] = { tabId, ok: false, error: chromeError(error) };
+    }
+  }
+
+  const pending = joined.filter(({ index }) => items[index] === undefined);
+  const verified = await Promise.allSettled(
+    pending.map(({ tabId }) => chrome.tabs.get(tabId))
+  );
+  for (let index = 0; index < pending.length; index += 1) {
+    const { index: itemIndex, tabId } = pending[index];
+    const result = verified[index];
+    if (result.status === "rejected") {
+      items[itemIndex] = {
+        tabId,
+        ok: false,
+        error: chromeError(result.reason)
+      };
+      continue;
+    }
+    if (normalizeGroupId(result.value.groupId) !== null) {
+      items[itemIndex] = {
+        tabId,
+        ok: false,
+        error: commandFailure(`Tab ${tabId} did not leave its group.`)
+      };
+      continue;
+    }
+    items[itemIndex] = { tabId, ok: true, changed: true, groupId: null };
   }
   return itemsOutcome(items);
 }
@@ -754,24 +844,22 @@ async function executeUpdateTabs(command) {
           });
           continue;
         }
-        await chrome.tabs.update(tabId, { pinned: changes.pinned });
+        tab = await chrome.tabs.update(tabId, { pinned: changes.pinned });
         changed = true;
-        tab = await chrome.tabs.get(tabId);
       }
       if (
         changes.muted !== undefined
         && (tab.mutedInfo?.muted === true) !== changes.muted
       ) {
-        await chrome.tabs.update(tabId, { muted: changes.muted });
+        tab = await chrome.tabs.update(tabId, { muted: changes.muted });
         changed = true;
       }
 
-      const finalTab = await chrome.tabs.get(tabId);
       const pinnedMatches =
-        changes.pinned === undefined || finalTab.pinned === changes.pinned;
+        changes.pinned === undefined || tab.pinned === changes.pinned;
       const mutedMatches =
         changes.muted === undefined
-        || (finalTab.mutedInfo?.muted === true) === changes.muted;
+        || (tab.mutedInfo?.muted === true) === changes.muted;
       if (pinnedMatches && mutedMatches) {
         items.push({ tabId, ok: true, changed });
       } else {
@@ -817,14 +905,17 @@ async function executeCreateGroup(command) {
     };
   }
 
+  const fetched = await Promise.allSettled(
+    command.tabIds.map((tabId) => chrome.tabs.get(tabId))
+  );
   const tabsByWindow = new Map();
-  for (const tabId of command.tabIds) {
-    let tab;
-    try {
-      tab = await chrome.tabs.get(tabId);
-    } catch (error) {
-      return { ok: false, error: chromeError(error) };
+  for (let index = 0; index < command.tabIds.length; index += 1) {
+    const tabId = command.tabIds[index];
+    const result = fetched[index];
+    if (result.status === "rejected") {
+      return { ok: false, error: chromeError(result.reason) };
     }
+    const tab = result.value;
     if (tab.pinned) {
       return {
         ok: false,
@@ -904,44 +995,53 @@ async function executeAddToGroup(command) {
     };
   }
 
+  const fetched = await Promise.allSettled(
+    command.tabIds.map((tabId) => chrome.tabs.get(tabId))
+  );
   const itemsById = new Map();
   const joinIds = [];
-  for (const tabId of command.tabIds) {
-    try {
-      const tab = await chrome.tabs.get(tabId);
-      if (tab.windowId !== command.expectedWindowId) {
-        itemsById.set(tabId, {
-          tabId,
-          ok: false,
-          error: staleWindow(
-            `Tab ${tabId} is in window ${tab.windowId}, not ${command.expectedWindowId}.`
-          )
-        });
-        continue;
-      }
-      if (tab.pinned) {
-        itemsById.set(tabId, {
-          tabId,
-          ok: false,
-          error: preconditionFailed(
-            `Tab ${tabId} is pinned; unpin it before grouping.`
-          )
-        });
-        continue;
-      }
-      if (tab.groupId === command.groupId) {
-        itemsById.set(tabId, {
-          tabId,
-          ok: true,
-          changed: false,
-          groupId: command.groupId
-        });
-        continue;
-      }
-      joinIds.push(tabId);
-    } catch (error) {
-      itemsById.set(tabId, { tabId, ok: false, error: chromeError(error) });
+  for (let index = 0; index < command.tabIds.length; index += 1) {
+    const tabId = command.tabIds[index];
+    const result = fetched[index];
+    if (result.status === "rejected") {
+      itemsById.set(tabId, {
+        tabId,
+        ok: false,
+        error: chromeError(result.reason)
+      });
+      continue;
     }
+    const tab = result.value;
+    if (tab.windowId !== command.expectedWindowId) {
+      itemsById.set(tabId, {
+        tabId,
+        ok: false,
+        error: staleWindow(
+          `Tab ${tabId} is in window ${tab.windowId}, not ${command.expectedWindowId}.`
+        )
+      });
+      continue;
+    }
+    if (tab.pinned) {
+      itemsById.set(tabId, {
+        tabId,
+        ok: false,
+        error: preconditionFailed(
+          `Tab ${tabId} is pinned; unpin it before grouping.`
+        )
+      });
+      continue;
+    }
+    if (tab.groupId === command.groupId) {
+      itemsById.set(tabId, {
+        tabId,
+        ok: true,
+        changed: false,
+        groupId: command.groupId
+      });
+      continue;
+    }
+    joinIds.push(tabId);
   }
 
   if (joinIds.length > 0) {
@@ -955,30 +1055,37 @@ async function executeAddToGroup(command) {
     }
   }
 
-  for (const tabId of command.tabIds) {
-    if (itemsById.has(tabId)) {
+  const unverified = command.tabIds.filter((tabId) => !itemsById.has(tabId));
+  const verified = await Promise.allSettled(
+    unverified.map((tabId) => chrome.tabs.get(tabId))
+  );
+  for (let index = 0; index < unverified.length; index += 1) {
+    const tabId = unverified[index];
+    const result = verified[index];
+    if (result.status === "rejected") {
+      itemsById.set(tabId, {
+        tabId,
+        ok: false,
+        error: chromeError(result.reason)
+      });
       continue;
     }
-    try {
-      const tab = await chrome.tabs.get(tabId);
-      if (tab.groupId === command.groupId) {
-        itemsById.set(tabId, {
-          tabId,
-          ok: true,
-          changed: true,
-          groupId: command.groupId
-        });
-      } else {
-        itemsById.set(tabId, {
-          tabId,
-          ok: false,
-          error: commandFailure(
-            `Tab ${tabId} did not join group ${command.groupId}.`
-          )
-        });
-      }
-    } catch (error) {
-      itemsById.set(tabId, { tabId, ok: false, error: chromeError(error) });
+    const tab = result.value;
+    if (tab.groupId === command.groupId) {
+      itemsById.set(tabId, {
+        tabId,
+        ok: true,
+        changed: true,
+        groupId: command.groupId
+      });
+    } else {
+      itemsById.set(tabId, {
+        tabId,
+        ok: false,
+        error: commandFailure(
+          `Tab ${tabId} did not join group ${command.groupId}.`
+        )
+      });
     }
   }
 
@@ -1100,16 +1207,24 @@ async function executeMoveTabs(command) {
     };
   }
 
+  const fetched = await Promise.allSettled(
+    command.tabIds.map((tabId) => chrome.tabs.get(tabId))
+  );
   const itemsById = new Map();
   const tabs = [];
-  for (const tabId of command.tabIds) {
-    try {
-      const tab = await chrome.tabs.get(tabId);
-      tabs.push(tab);
-      itemsById.set(tabId, { tabId, ok: true });
-    } catch (error) {
-      itemsById.set(tabId, { tabId, ok: false, error: chromeError(error) });
+  for (let position = 0; position < command.tabIds.length; position += 1) {
+    const tabId = command.tabIds[position];
+    const result = fetched[position];
+    if (result.status === "rejected") {
+      itemsById.set(tabId, {
+        tabId,
+        ok: false,
+        error: chromeError(result.reason)
+      });
+      continue;
     }
+    tabs.push(result.value);
+    itemsById.set(tabId, { tabId, ok: true });
   }
   if (tabs.length === 0) {
     return itemsOutcome(command.tabIds.map((tabId) => itemsById.get(tabId)));
@@ -1120,8 +1235,11 @@ async function executeMoveTabs(command) {
 
   let destinationTabs;
   try {
-    await chrome.windows.get(windowId);
-    destinationTabs = await chrome.tabs.query({ windowId });
+    const results = await Promise.all([
+      chrome.windows.get(windowId),
+      chrome.tabs.query({ windowId })
+    ]);
+    destinationTabs = results[1];
   } catch (error) {
     return {
       ok: false,
@@ -1140,6 +1258,16 @@ async function executeMoveTabs(command) {
   }
 
   const targetIds = new Set(tabs.map((tab) => tab.id));
+  const membersByGroup = new Map();
+  for (const candidate of destinationTabs) {
+    if (normalizeGroupId(candidate.groupId) === null) {
+      continue;
+    }
+    if (!membersByGroup.has(candidate.groupId)) {
+      membersByGroup.set(candidate.groupId, []);
+    }
+    membersByGroup.get(candidate.groupId).push(candidate);
+  }
   for (const tab of tabs) {
     if (normalizeGroupId(tab.groupId) === null) {
       continue;
@@ -1154,9 +1282,7 @@ async function executeMoveTabs(command) {
       });
       continue;
     }
-    const members = destinationTabs.filter(
-      (candidate) => candidate.groupId === tab.groupId
-    );
+    const members = membersByGroup.get(tab.groupId) ?? [];
     if (!members.every((member) => targetIds.has(member.id))) {
       itemsById.set(tab.id, {
         tabId: tab.id,
@@ -1216,16 +1342,28 @@ async function executeMoveTabs(command) {
     }
   }
 
-  for (const tabId of moveIds) {
+  const verified = await Promise.allSettled(
+    moveIds.map((tabId) => chrome.tabs.get(tabId))
+  );
+  for (let position = 0; position < moveIds.length; position += 1) {
+    const tabId = moveIds[position];
     if (!itemsById.get(tabId).ok) {
       continue;
     }
-    try {
-      const tab = await chrome.tabs.get(tabId);
-      itemsById.set(tabId, { tabId, ok: true, observed: observedTab(tab) });
-    } catch (error) {
-      itemsById.set(tabId, { tabId, ok: false, error: chromeError(error) });
+    const result = verified[position];
+    if (result.status === "rejected") {
+      itemsById.set(tabId, {
+        tabId,
+        ok: false,
+        error: chromeError(result.reason)
+      });
+      continue;
     }
+    itemsById.set(tabId, {
+      tabId,
+      ok: true,
+      observed: observedTab(result.value)
+    });
   }
 
   return itemsOutcome(command.tabIds.map((tabId) => itemsById.get(tabId)));

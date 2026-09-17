@@ -216,7 +216,7 @@ is not greater than the last one for that `sourceId` is dropped.
 Every command carries the `sourceId` of the snapshot used to resolve its IDs:
 
 ```json
-{ "type": "activate-tab", "requestId": "01J...", "sourceId": "9f21...", "tabId": 123 }
+{ "type": "activate-tab", "requestId": "01J...", "sourceId": "9f21...", "tabId": 123, "windowId": 1 }
 ```
 
 - Commands route to the source they name, never to the freshest source.
@@ -330,7 +330,7 @@ speak the socket directly send the same JSON.
 
 | Command | Fields | Result |
 | --- | --- | --- |
-| `activate-tab` | `tabId` | `{}` |
+| `activate-tab` | `tabId`, `windowId?` | `{ windowId, discarded?, timings }` |
 | `close-tabs` | `tabIds` | `{ tabs: [per-tab] }` |
 | `move-tabs` | `tabIds`, `destination: { windowId?, index? }` | `{ tabs: [per-tab with observed state] }` |
 | `move-group` | `groupId`, `expectedWindowId`, `index` | `{ groupId, windowId, index, changed }` |
@@ -342,6 +342,14 @@ speak the socket directly send the same JSON.
 
 `tabIds` is a non-empty array of unique tab ids. `groupId`s are numeric and
 session-scoped; titles are never sent as identity.
+
+`activate-tab` accepts an optional `windowId`, the window the client resolved
+for `tabId` from its snapshot. When it is present, the producer focuses that
+window and activates the tab without reading the tab first; the result then
+omits `discarded` and `timings.get`. Without `windowId`, the producer resolves
+the window through a tab lookup and reports `discarded`. A stale `windowId`
+can focus an empty or wrong window before the activation fails, so clients
+must send the id from a recent snapshot.
 
 ### Per-tab items
 
@@ -379,7 +387,7 @@ and never moves tabs between windows. Items are keyed by window:
 ### Semantics
 
 - Bulk operations are not atomic. The extension prevalidates, executes
-  serially, re-queries every target, and reports per-item outcomes. It never
+  serially, re-checks every target, and reports per-item outcomes. It never
   rolls back and never claims atomicity.
 - `close-tabs` treats a missing tab as `tab-not-found`; closing is not
   idempotent.

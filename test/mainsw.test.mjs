@@ -631,3 +631,256 @@ test("activate-tab commands run FIFO and reject more than 64 in flight", async (
     "The overflow command must be rejected without being queued."
   );
 });
+
+test("activate-tab with windowId skips the tab lookup", async () => {
+  const sent = [];
+  const portMessage = event();
+  const portDisconnect = event();
+  const updatedWindows = [];
+  const updatedTabs = [];
+  let tabGetCalls = 0;
+
+  globalThis.chrome = {
+    runtime: {
+      getURL(path) {
+        return `chrome-extension://test${path}`;
+      },
+      connectNative() {
+        return {
+          postMessage(message) {
+            sent.push(message);
+          },
+          onMessage: portMessage,
+          onDisconnect: portDisconnect
+        };
+      },
+      onInstalled: event(),
+      onStartup: event(),
+      lastError: undefined
+    },
+    storage: {
+      local: createStorage()
+    },
+    tabs: {
+      query() {
+        return Promise.resolve([]);
+      },
+      get(tabId) {
+        tabGetCalls += 1;
+        return Promise.reject(new Error(`No tab with id: ${tabId}.`));
+      },
+      update(tabId, changes) {
+        updatedTabs.push([tabId, changes]);
+        return Promise.resolve({ id: tabId, windowId: 4 });
+      },
+      captureVisibleTab() {
+        return new Promise(() => {});
+      },
+      onActivated: event(),
+      onAttached: event(),
+      onCreated: event(),
+      onDetached: event(),
+      onMoved: event(),
+      onRemoved: event(),
+      onReplaced: event(),
+      onUpdated: event()
+    },
+    tabGroups: {
+      query() {
+        return Promise.resolve([]);
+      },
+      onCreated: event(),
+      onMoved: event(),
+      onRemoved: event(),
+      onUpdated: event()
+    },
+    windows: {
+      update(windowId, changes) {
+        updatedWindows.push([windowId, changes]);
+        return Promise.resolve({ id: windowId });
+      },
+      onCreated: event(),
+      onFocusChanged: event(),
+      onRemoved: event()
+    }
+  };
+  globalThis.fetch = async () =>
+    new Response(new Uint8Array([137, 80, 78, 71]), {
+      headers: { "content-type": "image/png" }
+    });
+
+  await import(`../mainsw.js?window-id=${Date.now()}`);
+  await waitFor(() => sent.some((message) => message.type === "hello"));
+
+  portMessage.emit({
+    type: "activate-tab",
+    tabId: 30,
+    windowId: 4,
+    requestId: "req-fast"
+  });
+  await waitFor(() =>
+    sent.some(
+      (message) =>
+        message.type === "command-result"
+        && message.requestId === "req-fast"
+    )
+  );
+  const fast = sent.find((message) => message.requestId === "req-fast");
+  assert.equal(fast.ok, true);
+  assert.deepEqual(updatedWindows, [[4, { focused: true }]]);
+  assert.deepEqual(updatedTabs, [[30, { active: true }]]);
+  assert.equal(tabGetCalls, 0, "windowId must skip the tabs.get round trip");
+  assert.deepEqual(
+    { tabId: fast.result.tabId, windowId: fast.result.windowId },
+    { tabId: 30, windowId: 4 }
+  );
+  assert.equal("discarded" in fast.result, false);
+  assert.equal("get" in fast.result.timings, false);
+  for (const phase of ["focus", "activate", "total"]) {
+    assert.equal(typeof fast.result.timings[phase], "number");
+  }
+
+  portMessage.emit({
+    type: "activate-tab",
+    tabId: 30,
+    windowId: "4",
+    requestId: "req-bad"
+  });
+  await waitFor(() =>
+    sent.some(
+      (message) =>
+        message.type === "command-result"
+        && message.requestId === "req-bad"
+    )
+  );
+  const bad = sent.find((message) => message.requestId === "req-bad");
+  assert.equal(bad.ok, false);
+  assert.equal(bad.error.code, "invalid-message");
+  assert.deepEqual(updatedWindows, [[4, { focused: true }]]);
+});
+
+function createPreviewHarness(initialStatus) {
+  const sent = [];
+  const portMessage = event();
+  const portDisconnect = event();
+  const onUpdated = event();
+  const captures = [];
+  const tab = {
+    id: 1,
+    windowId: 1,
+    index: 0,
+    active: true,
+    pinned: false,
+    groupId: -1,
+    mutedInfo: { muted: false },
+    audible: false,
+    discarded: false,
+    status: initialStatus,
+    title: "Current",
+    url: "https://current.example",
+    lastAccessed: 30
+  };
+
+  globalThis.chrome = {
+    runtime: {
+      getURL(path) {
+        return `chrome-extension://test${path}`;
+      },
+      connectNative() {
+        return {
+          postMessage(message) {
+            sent.push(message);
+          },
+          onMessage: portMessage,
+          onDisconnect: portDisconnect
+        };
+      },
+      onInstalled: event(),
+      onStartup: event(),
+      lastError: undefined
+    },
+    storage: {
+      local: createStorage()
+    },
+    tabs: {
+      query(query) {
+        return Promise.resolve(
+          query.active && query.lastFocusedWindow ? [tab] : [tab]
+        );
+      },
+      get(tabId) {
+        return tabId === tab.id
+          ? Promise.resolve(tab)
+          : Promise.reject(new Error(`No tab with id: ${tabId}.`));
+      },
+      captureVisibleTab(windowId, options) {
+        captures.push([windowId, options]);
+        return Promise.resolve("data:image/jpeg;base64,AAAA");
+      },
+      onActivated: event(),
+      onAttached: event(),
+      onCreated: event(),
+      onDetached: event(),
+      onMoved: event(),
+      onRemoved: event(),
+      onReplaced: event(),
+      onUpdated
+    },
+    tabGroups: {
+      query() {
+        return Promise.resolve([]);
+      },
+      onCreated: event(),
+      onMoved: event(),
+      onRemoved: event(),
+      onUpdated: event()
+    },
+    windows: {
+      update() {
+        return Promise.resolve({});
+      },
+      onCreated: event(),
+      onFocusChanged: event(),
+      onRemoved: event()
+    }
+  };
+  globalThis.fetch = async () =>
+    new Response(new Uint8Array([137, 80, 78, 71]), {
+      headers: { "content-type": "image/png" }
+    });
+
+  return { sent, portMessage, onUpdated, captures, tab };
+}
+
+test("previews are captured soon after activation", async () => {
+  const harness = createPreviewHarness("complete");
+
+  await import(`../mainsw.js?preview-early=${Date.now()}`);
+  harness.portMessage.emit({ type: "host-ready" });
+  await waitFor(() => harness.captures.length === 1, 600);
+  assert.deepEqual(harness.captures[0], [1, { format: "jpeg", quality: 45 }]);
+  await new Promise((resolve) => setTimeout(resolve, 900));
+  assert.equal(
+    harness.captures.length,
+    1,
+    "A preview of a settled page must not be recaptured."
+  );
+});
+
+test("a preview captured while loading is replaced once the page settles", async () => {
+  const harness = createPreviewHarness("loading");
+
+  await import(`../mainsw.js?preview-loading=${Date.now()}`);
+  harness.portMessage.emit({ type: "host-ready" });
+  await waitFor(() => harness.captures.length === 1, 600);
+  await waitFor(() => harness.captures.length === 2, 1_500);
+  harness.tab.status = "complete";
+  harness.onUpdated.emit(1, { status: "complete" }, harness.tab);
+  await waitFor(() => harness.captures.length === 3, 2_000);
+  await new Promise((resolve) => setTimeout(resolve, 700));
+  assert.equal(
+    harness.captures.length,
+    3,
+    "Once the page has settled, the preview must not be captured again."
+  );
+});

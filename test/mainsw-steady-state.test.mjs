@@ -340,3 +340,39 @@ test("reconnects keep the profile id and mint a new source id", async () => {
     "A new source must restart the revision at 1."
   );
 });
+
+test("favicons are fetched with bounded concurrency", async () => {
+  const tabs = exampleTabs(12);
+  let active = 0;
+  let peak = 0;
+  const harness = createHarness({
+    tabs,
+    fetchImpl: () =>
+      new Promise((resolve) => {
+        active += 1;
+        peak = Math.max(peak, active);
+        setTimeout(() => {
+          active -= 1;
+          resolve(
+            new Response(new Uint8Array([137, 80, 78, 71]), {
+              headers: { "content-type": "image/png" }
+            })
+          );
+        }, 25);
+      })
+  });
+
+  await import(`../mainsw.js?favicon-concurrency=${Date.now()}`);
+  harness.portMessage.emit({ type: "host-ready" });
+  await waitFor(() => harness.stats.faviconRequests === 12);
+  await waitFor(() => peak > 1);
+  assert.ok(
+    peak <= 4,
+    `favicon fetches must stay within the concurrency cap; saw ${peak}`
+  );
+  assert.equal(
+    harness.stats.faviconRequests,
+    12,
+    "Every preview tab must still receive exactly one favicon request."
+  );
+});

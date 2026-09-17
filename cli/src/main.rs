@@ -883,12 +883,16 @@ fn run_switch(selector: &str, force_id: bool, mru: bool) -> Result<()> {
         let tab = resolve_tab(snapshot, selector, force_id, mru)?;
         ResolvedTab {
             id: tab.id,
+            window_id: tab.window_id,
             title: tab_title(tab),
             host: display_host(&tab.url),
         }
     };
-    let outcome =
-        bridge.run_command("activate-tab", json!({ "tabId": resolved.id }), timeout)?;
+    let outcome = bridge.run_command(
+        "activate-tab",
+        json!({ "tabId": resolved.id, "windowId": resolved.window_id }),
+        timeout,
+    )?;
     ensure_command_ok(&outcome)?;
     write_stdout(&format!(
         "Switched to {} ({})\n",
@@ -1334,6 +1338,7 @@ fn count_phrase(count: usize, noun: &str) -> String {
 
 struct ResolvedTab {
     id: i64,
+    window_id: i64,
     title: String,
     host: String,
 }

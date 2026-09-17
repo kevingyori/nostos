@@ -210,7 +210,7 @@ All commands carry `requestId` and `sourceId`.
 
 | Command | Payload | Result |
 | --- | --- | --- |
-| `activate-tab` | `tabId` | - |
+| `activate-tab` | `tabId`, `windowId?` | `{ windowId, discarded?, timings }` |
 | `close-tabs` | `tabIds` | per-item outcomes |
 | `move-tabs` | `tabIds`, `destination: {windowId?, index?}` | observed `windowId`, `index`, `groupId`, `pinned` per tab |
 | `create-group` | `tabIds`, `title`, `color?`, `windowPolicy: "per-window"` | `groups: [{groupId, windowId, tabIds}]` |

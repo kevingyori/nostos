@@ -365,12 +365,17 @@ struct ActivateTab: Codable, Equatable {
     let requestId: String
     let sourceId: String
     let tabId: Int
+    /// The window that owns `tabId`, resolved from the client's snapshot. It
+    /// lets the extension skip its own tab lookup; a nil window falls back to
+    /// one before the switch.
+    let windowId: Int?
 
-    init(tabId: Int, requestId: String, sourceId: String) {
+    init(tabId: Int, windowId: Int? = nil, requestId: String, sourceId: String) {
         type = "activate-tab"
         self.requestId = requestId
         self.sourceId = sourceId
         self.tabId = tabId
+        self.windowId = windowId
     }
 }
 

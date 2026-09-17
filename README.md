@@ -121,10 +121,13 @@ access, so tabs you have not visited since installing show a blank surface
 until their first activation.
 
 Previews are kept in memory only, limited to the 20 most recent tabs, and are
-never written to disk. Capture waits until a tab has stayed active for 750 ms,
-so rapid Control+Tab runs stay on the lightweight switching path. A tab whose
-preview is less than 30 seconds old is not captured again, so revisiting a
-recent tab never pays the capture cost.
+never written to disk. Capture happens in two phases: an early frame once a tab
+has stayed active for 200 ms, so briefly visited tabs still get a card, and a
+settle frame at 750 ms that replaces the first if the page was still loading.
+Rapid Control+Tab runs stay on the lightweight switching path because each
+switch replaces the pending capture. A tab whose settled preview is less than
+30 seconds old is not captured again, so revisiting a recent tab never pays the
+capture cost.
 
 ## Troubleshooting
 

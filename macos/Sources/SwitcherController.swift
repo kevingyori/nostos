@@ -6,7 +6,7 @@ final class SwitcherController {
 
     private(set) var state: SwitcherState
     private let panel: SwitcherPanel
-    private let activate: (Int) -> Void
+    private let activate: (Int, Int?) -> Void
     private var overlayWorkItem: DispatchWorkItem?
     private var latestSnapshot: TabsSnapshot?
     private var pendingPreviews: [Int: TabPreviewImage] = [:]
@@ -16,7 +16,7 @@ final class SwitcherController {
     init(
         panel: SwitcherPanel,
         maximumTabs: Int,
-        activate: @escaping (Int) -> Void
+        activate: @escaping (Int, Int?) -> Void
     ) {
         self.panel = panel
         state = SwitcherState(maximumTabs: maximumTabs)
@@ -113,7 +113,7 @@ final class SwitcherController {
         panel.orderOut(nil)
         _ = state.finish()
         applyPendingVisualUpdates()
-        activate(tabId)
+        activate(tabId, windowId(for: tabId))
     }
 
     func finishSwitch() {
@@ -123,8 +123,15 @@ final class SwitcherController {
 
         if let tabId = state.finish() {
             applyPendingVisualUpdates()
-            activate(tabId)
+            activate(tabId, windowId(for: tabId))
         }
+    }
+
+    /// The window that owns a tab, from the latest snapshot. The extension
+    /// falls back to its own lookup when this is nil, so a missing snapshot
+    /// only costs a little latency.
+    private func windowId(for tabId: Int) -> Int? {
+        latestSnapshot?.tabs.first(where: { $0.id == tabId })?.windowId
     }
 
     func cancelSwitch() {

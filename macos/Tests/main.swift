@@ -1214,12 +1214,16 @@ private func testBridgeLogsSwitcherActivations() throws {
     )
     _ = try waitForSnapshot(receivedSnapshot)
 
-    bridge.activate(tabId: 2)
+    bridge.activate(tabId: 2, windowId: 1)
     guard let forwarded = try readMessage(ActivateTab.self, from: host) else {
         throw TestFailure(
             description: "Bridge must dispatch the switcher activation."
         )
     }
+    try expect(
+        forwarded.windowId == 1,
+        "Switcher activations must carry the tab's window."
+    )
     try sendMessage(
         CommandResult(
             requestId: forwarded.requestId,
@@ -1383,7 +1387,7 @@ private func testBridgeRoundTrip() throws {
         "Bridge must downsample favicons to display-sized images."
     )
 
-    bridge.activate(tabId: 2)
+    bridge.activate(tabId: 2, windowId: 1)
     var response = [UInt8](repeating: 0, count: 256)
     let responseLength = Darwin.read(
         descriptor,
@@ -1397,9 +1401,10 @@ private func testBridgeRoundTrip() throws {
     try expect(
         responseObject?["type"] as? String == "activate-tab"
             && responseObject?["tabId"] as? Int == 2
+            && responseObject?["windowId"] as? Int == 1
             && responseObject?["requestId"] != nil
             && responseObject?["sourceId"] as? String == testSourceId,
-        "Activation requests must carry request and source identity."
+        "Activation requests must carry request, source, and window identity."
     )
 }
 

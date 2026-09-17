@@ -109,6 +109,10 @@ impl AppClient {
         assert_eq!(request["type"], "activate-tab");
         assert_eq!(request["sourceId"], "source-1");
         assert_eq!(request["tabId"], tab_id);
+        assert!(
+            request["windowId"].is_i64(),
+            "activate-tab must carry the resolved window id: {request}"
+        );
         request
     }
 
@@ -540,6 +544,7 @@ fn switch_reports_a_failed_activation() {
     client.send(&snapshot());
 
     let request = client.expect_activate_tab(5);
+    assert_eq!(request["windowId"], 1, "tab 5 lives in window 1");
     client.send(&json!({
         "type": "command-result",
         "requestId": request["requestId"],
@@ -568,6 +573,7 @@ fn switch_matches_the_command_result_by_request_id() {
     client.send(&snapshot());
 
     let request = client.expect_activate_tab(9);
+    assert_eq!(request["windowId"], 1, "tab 9 lives in window 1");
     let request_id = request["requestId"].as_str().unwrap().to_string();
     assert_eq!(request_id.len(), 26, "not a ULID: {request}");
     assert!(

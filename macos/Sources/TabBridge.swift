@@ -155,9 +155,9 @@ final class TabBridge {
         }
     }
 
-    func activate(tabId: Int) {
+    func activate(tabId: Int, windowId: Int?) {
         queue.async { [weak self] in
-            self?.dispatchActivation(tabId: tabId)
+            self?.dispatchActivation(tabId: tabId, windowId: windowId)
         }
     }
 
@@ -576,7 +576,7 @@ final class TabBridge {
         )
     }
 
-    private func dispatchActivation(tabId: Int) {
+    private func dispatchActivation(tabId: Int, windowId: Int?) {
         guard let sourceDescriptor = sourceClientDescriptor,
               let source = clients[sourceDescriptor],
               let sourceId = source.sourceId,
@@ -595,6 +595,7 @@ final class TabBridge {
         }
         let request = ActivateTab(
             tabId: tabId,
+            windowId: windowId,
             requestId: UUID().uuidString,
             sourceId: sourceId
         )

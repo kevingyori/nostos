@@ -31,8 +31,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         controller = SwitcherController(
             panel: panel,
             maximumTabs: SwitcherPreferences.maximumTabs,
-            activate: { [weak bridge] tabId in
-                bridge?.activate(tabId: tabId)
+            activate: { [weak bridge] tabId, windowId in
+                bridge?.activate(tabId: tabId, windowId: windowId)
             }
         )
         keyboardMonitor = KeyboardMonitor(controller: controller)
