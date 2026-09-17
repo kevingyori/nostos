@@ -8,6 +8,7 @@ name = "nostos"
 path = "src/main.rs"
 
 [dependencies]
+memchr = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 
