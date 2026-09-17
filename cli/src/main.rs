@@ -835,23 +835,27 @@ fn run_status(json: bool) -> Result<()> {
 fn run_list(json: bool, mru: bool) -> Result<()> {
     let timeout = command_timeout();
     let mut bridge = Bridge::connect(&socket_path()?, timeout)?;
-    let snapshot = bridge.wait_for_snapshot(timeout)?;
+    let snapshot = bridge.take_snapshot(timeout)?;
     if json {
-        let raw = snapshot_with_positions(snapshot);
+        let raw = snapshot_with_positions(snapshot)?;
         let output = serde_json::to_string_pretty(&raw)
             .map_err(|error| CliError::new(format!("Could not encode the snapshot: {error}")))?;
         write_stdout(&format!("{output}\n"))?;
     } else {
-        print_tabs(snapshot, mru)?;
+        print_tabs(&snapshot, mru)?;
     }
     Ok(())
 }
 
 /// Adds the 1-based sidebar position to every tab. Positions are the numbers
 /// selectors accept; the array order stays as received (most recently used).
-fn snapshot_with_positions(snapshot: &ConnectedSnapshot) -> Value {
-    let mut raw = snapshot.raw.clone();
-    let mut ordered: Vec<&TabSummary> = snapshot.parsed.tabs.iter().collect();
+/// The snapshot's JSON line is parsed back into a value here, so the common
+/// commands never pay for a generic value tree.
+fn snapshot_with_positions(snapshot: ConnectedSnapshot) -> Result<Value> {
+    let ConnectedSnapshot { line, parsed } = snapshot;
+    let mut raw: Value = serde_json::from_str(&line)
+        .map_err(|error| CliError::new(format!("Could not re-read the snapshot: {error}")))?;
+    let mut ordered: Vec<&TabSummary> = parsed.tabs.iter().collect();
     ordered.sort_by_key(|tab| (tab.window_id, tab.index));
     let positions: HashMap<i64, usize> = ordered
         .iter()
@@ -872,7 +876,7 @@ fn snapshot_with_positions(snapshot: &ConnectedSnapshot) -> Value {
             }
         }
     }
-    raw
+    Ok(raw)
 }
 
 fn run_switch(selector: &str, force_id: bool, mru: bool) -> Result<()> {

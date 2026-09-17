@@ -8,8 +8,8 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 
 use crate::protocol::{
-    instance_id, parse_command_result, parse_hello_result, parse_snapshot, request_id,
-    CommandResult, HelloResult, ProtocolError, Snapshot, PROTOCOL_VERSION,
+    instance_id, parse_message, request_id, CommandResult, HelloResult, Message, ProtocolError,
+    Snapshot, PROTOCOL_VERSION,
 };
 use crate::{CliError, Result};
 
@@ -18,8 +18,11 @@ const MAX_JSON_LINE_BYTES: usize = 8 * 1024 * 1024;
 const READ_CHUNK_BYTES: usize = 64 * 1024;
 const DEFAULT_REFRESH_TIMEOUT_MS: u64 = 1_500;
 
+/// A snapshot plus the JSON line it arrived on. The line is kept so commands
+/// that echo the document (`list --json`) can rebuild it on demand; most
+/// commands only ever touch `parsed`.
 pub struct ConnectedSnapshot {
-    pub raw: Value,
+    pub line: String,
     pub parsed: Snapshot,
 }
 
@@ -97,18 +100,17 @@ impl Bridge {
                 return Err(handshake_timeout());
             }
             match self.connection.messages.recv_timeout(remaining) {
-                Ok(Incoming::Message(value)) => {
-                    if let Some(result) = parse_hello_result(&value) {
-                        if result.ok {
-                            self.hello = Some(result);
-                            return Ok(());
-                        }
-                        return Err(hello_failed(&result));
+                Ok(Incoming::Message(Message::HelloResult(result))) => {
+                    if result.ok {
+                        self.hello = Some(result);
+                        return Ok(());
                     }
-                    if let Some(parsed) = parse_snapshot(&value) {
-                        self.snapshot = Some(ConnectedSnapshot { raw: value, parsed });
-                    }
+                    return Err(hello_failed(&result));
                 }
+                Ok(Incoming::Message(Message::Snapshot { line, parsed })) => {
+                    self.snapshot = Some(ConnectedSnapshot { line, parsed });
+                }
+                Ok(Incoming::Message(_)) => {}
                 Ok(Incoming::Error(error)) => return Err(CliError::new(error)),
                 Err(RecvTimeoutError::Timeout) => return Err(handshake_timeout()),
                 Err(RecvTimeoutError::Disconnected) => return Err(app_disconnected()),
@@ -130,17 +132,23 @@ impl Bridge {
                 return Err(chrome_not_connected());
             }
             match self.connection.messages.recv_timeout(remaining) {
-                Ok(Incoming::Message(value)) => {
-                    if let Some(parsed) = parse_snapshot(&value) {
-                        self.snapshot = Some(ConnectedSnapshot { raw: value, parsed });
-                    }
+                Ok(Incoming::Message(Message::Snapshot { line, parsed })) => {
+                    self.snapshot = Some(ConnectedSnapshot { line, parsed });
                 }
+                Ok(Incoming::Message(_)) => {}
                 Ok(Incoming::Error(error)) => return Err(CliError::new(error)),
                 Err(RecvTimeoutError::Timeout) => return Err(chrome_not_connected()),
                 Err(RecvTimeoutError::Disconnected) => return Err(app_disconnected()),
             }
         }
         Ok(self.snapshot.as_ref().expect("snapshot was just set"))
+    }
+
+    /// Moves the snapshot out of the bridge, for commands that consume it and
+    /// never issue another command (`list --json`).
+    pub fn take_snapshot(&mut self, timeout: Duration) -> Result<ConnectedSnapshot> {
+        self.wait_for_snapshot(timeout)?;
+        Ok(self.snapshot.take().expect("snapshot was just set"))
     }
 
     /// Sends one command envelope and waits for the correlated result.
@@ -189,28 +197,22 @@ impl Bridge {
                 )));
             }
             match self.connection.messages.recv_timeout(remaining) {
-                Ok(Incoming::Message(value)) => {
-                    if let Some(parsed) = parse_snapshot(&value) {
-                        self.snapshot = Some(ConnectedSnapshot { raw: value, parsed });
-                        continue;
-                    }
-                    if let Some(parsed) = parse_command_result(&value) {
-                        if parsed.request_id == request_id {
-                            let outcome = CommandOutcome { raw: value, parsed };
-                            // Give the next command in a script a fresh state
-                            // to resolve against. Activation is excluded to
-                            // keep the switching path fast.
-                            if outcome.parsed.ok && command != "activate-tab" {
-                                self.wait_for_refresh(
-                                    &source_id,
-                                    resolved_revision,
-                                    refresh_timeout(),
-                                );
-                            }
-                            return Ok(outcome);
+                Ok(Incoming::Message(Message::Snapshot { line, parsed })) => {
+                    self.snapshot = Some(ConnectedSnapshot { line, parsed });
+                }
+                Ok(Incoming::Message(Message::CommandResult { raw, parsed })) => {
+                    if parsed.request_id == request_id {
+                        let outcome = CommandOutcome { raw, parsed };
+                        // Give the next command in a script a fresh state
+                        // to resolve against. Activation is excluded to
+                        // keep the switching path fast.
+                        if outcome.parsed.ok && command != "activate-tab" {
+                            self.wait_for_refresh(&source_id, resolved_revision, refresh_timeout());
                         }
+                        return Ok(outcome);
                     }
                 }
+                Ok(Incoming::Message(_)) => {}
                 Ok(Incoming::Error(error)) => return Err(CliError::new(error)),
                 Err(RecvTimeoutError::Timeout) => {
                     return Err(outcome_unknown(&format!(
@@ -241,14 +243,13 @@ impl Bridge {
                 return;
             }
             match self.connection.messages.recv_timeout(remaining) {
-                Ok(Incoming::Message(value)) => {
-                    if let Some(parsed) = parse_snapshot(&value) {
-                        self.snapshot = Some(ConnectedSnapshot { raw: value, parsed });
-                        if self.has_newer_snapshot(source_id, revision) {
-                            return;
-                        }
+                Ok(Incoming::Message(Message::Snapshot { line, parsed })) => {
+                    self.snapshot = Some(ConnectedSnapshot { line, parsed });
+                    if self.has_newer_snapshot(source_id, revision) {
+                        return;
                     }
                 }
+                Ok(Incoming::Message(_)) => {}
                 Ok(Incoming::Error(_)) => return,
                 Err(RecvTimeoutError::Timeout) => return,
                 Err(RecvTimeoutError::Disconnected) => return,
@@ -273,8 +274,11 @@ fn refresh_timeout() -> Duration {
         .unwrap_or(Duration::from_millis(DEFAULT_REFRESH_TIMEOUT_MS))
 }
 
+/// Messages are moved once per socket line, so the size difference between
+/// the variants is not worth an extra heap allocation to flatten.
+#[allow(clippy::large_enum_variant)]
 enum Incoming {
-    Message(Value),
+    Message(Message),
     Error(String),
 }
 
@@ -366,8 +370,8 @@ fn spawn_reader(stream: UnixStream) -> HostConnection {
         let mut reader = LineReader::new(stream);
         loop {
             let incoming = match reader.next_line() {
-                Ok(Some(line)) => match serde_json::from_str::<Value>(&line) {
-                    Ok(value) => Incoming::Message(value),
+                Ok(Some(line)) => match parse_message(line) {
+                    Ok(message) => Incoming::Message(message),
                     Err(error) => {
                         Incoming::Error(format!("The Nostos host sent invalid data: {error}"))
                     }

@@ -45,6 +45,8 @@ pub struct TabGroup {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Snapshot {
+    #[serde(rename = "type")]
+    pub message_type: String,
     pub generated_at: f64,
     pub active_tab_id: Option<i64>,
     #[serde(default)]
@@ -59,6 +61,8 @@ pub struct Snapshot {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HelloResult {
+    #[serde(rename = "type")]
+    pub message_type: String,
     pub ok: bool,
     pub version: Option<u32>,
     pub hub_version: Option<String>,
@@ -83,6 +87,8 @@ pub struct SourceStatus {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CommandResult {
+    #[serde(rename = "type")]
+    pub message_type: String,
     pub request_id: String,
     pub command: String,
     pub source_id: Option<String>,
@@ -97,25 +103,41 @@ pub struct ProtocolError {
     pub message: String,
 }
 
-pub fn parse_snapshot(value: &Value) -> Option<Snapshot> {
-    if message_type(value) != Some("tabs-snapshot") {
-        return None;
-    }
-    serde_json::from_value(value.clone()).ok()
+/// A decoded wire message.
+///
+/// Snapshots keep their original JSON line but are deserialized straight into
+/// typed structs. Commands that do not echo the document never build a
+/// `serde_json::Value` tree, which is where most of the parsing time and
+/// allocation used to go; `list --json` re-parses the kept line only when it
+/// actually needs it. Command results and hello results are small, so they are
+/// decoded eagerly.
+pub enum Message {
+    Snapshot { line: String, parsed: Snapshot },
+    HelloResult(HelloResult),
+    CommandResult { raw: Value, parsed: CommandResult },
+    Ignored,
 }
 
-pub fn parse_hello_result(value: &Value) -> Option<HelloResult> {
-    if message_type(value) != Some("hello-result") {
-        return None;
+/// Decodes one line into a typed message. A line that is valid JSON but not a
+/// recognized message decodes to `Ignored`; only invalid JSON is an error.
+pub fn parse_message(line: String) -> Result<Message, serde_json::Error> {
+    if let Ok(parsed) = serde_json::from_str::<Snapshot>(&line) {
+        if parsed.message_type == "tabs-snapshot" {
+            return Ok(Message::Snapshot { line, parsed });
+        }
     }
-    serde_json::from_value(value.clone()).ok()
-}
-
-pub fn parse_command_result(value: &Value) -> Option<CommandResult> {
-    if message_type(value) != Some("command-result") {
-        return None;
+    if let Ok(parsed) = serde_json::from_str::<HelloResult>(&line) {
+        if parsed.message_type == "hello-result" {
+            return Ok(Message::HelloResult(parsed));
+        }
     }
-    serde_json::from_value(value.clone()).ok()
+    let raw: Value = serde_json::from_str(&line)?;
+    if let Ok(parsed) = CommandResult::deserialize(&raw) {
+        if parsed.message_type == "command-result" {
+            return Ok(Message::CommandResult { raw, parsed });
+        }
+    }
+    Ok(Message::Ignored)
 }
 
 /// A per-process client instance id, for example `nostos-1f6c...`.
@@ -132,10 +154,6 @@ pub fn request_id() -> String {
         .unwrap_or(0);
     bytes[..6].copy_from_slice(&millis.to_be_bytes()[2..]);
     encode_ulid(bytes)
-}
-
-fn message_type(value: &Value) -> Option<&str> {
-    value.get("type")?.as_str()
 }
 
 fn random_bytes() -> [u8; 16] {
