@@ -210,9 +210,9 @@ test("service worker sends hello, MRU snapshots with identity, and command resul
   assert.equal(hello.role, "producer");
   assert.deepEqual(hello.protocol, { min: 1, max: 1 });
   assert.equal(hello.client.name, "nostos-extension");
-  assert.equal(hello.client.version, "4.6.3");
+  assert.equal(hello.client.version, "4.7.0");
   assert.equal(hello.client.instanceId, hello.source.sourceId);
-  assert.equal(hello.source.extensionVersion, "4.6.3");
+  assert.equal(hello.source.extensionVersion, "4.7.0");
   assert.equal(typeof hello.source.profileId, "string");
   assert.equal(storage.values.get("profileId"), hello.source.profileId);
   assert.deepEqual(hello.publish, [

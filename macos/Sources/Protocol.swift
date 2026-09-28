@@ -123,7 +123,7 @@ struct HelloResultMessage: Codable, Equatable {
 
     static var hubVersion: String {
         Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String
-            ?? "4.6.0"
+            ?? "4.7.0"
     }
 }
 
