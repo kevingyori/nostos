@@ -178,6 +178,13 @@ test("snapshots include every tab, not just the preview window", async () => {
   );
   assert.equal(typeof firstSnapshot.profileId, "string");
   assert.equal(typeof firstSnapshot.sourceId, "string");
+  for (const phase of ["query", "serialize", "total"]) {
+    assert.equal(
+      typeof firstSnapshot.timings[phase],
+      "number",
+      `snapshots must report a ${phase} timing`
+    );
+  }
   assert.equal(
     harness.storage.values.get("profileId"),
     firstSnapshot.profileId,

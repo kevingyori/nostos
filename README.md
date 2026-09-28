@@ -94,6 +94,10 @@ Nostos only captures keys while Chrome is frontmost.
 The switcher appears about 0.2 seconds after you press Tab, or immediately if
 you press Tab again before then, so quick flips never flash a popup. Moving the
 pointer over a card selects it, and clicking a card activates it right away.
+If Chrome is slow to answer a switch, the presses you make while it is busy
+collapse into the newest selection: when Chrome catches up, the burst replays
+once instead of once per press, so a slow tab cannot stack up a queue of stale
+switches.
 
 The popup is a non-activating panel, so Chrome stays frontmost throughout.
 Cards sit centered in one row when they fit and are balanced across extra rows
@@ -181,10 +185,19 @@ bun run install-host -- <extension-id>
 
 Reload the extension once after registering a development host.
 
+### Extension versions
+
+`manifest.json` carries the extension version. Bump it for every extension
+change (`4.6` to `4.6.1`, and so on) so `nostos status` and the `hello`
+handshake report which build Chrome actually loaded; a reload that did not take
+otherwise looks identical to one that did.
+
 ### Switch timing log
 
-Every Control+Tab activation appends one JSON line to
-`~/Library/Logs/Nostos/switcher.log`. Each entry has the app round trip
+Every Control+Tab activation that reaches Chrome appends one JSON line to
+`~/Library/Logs/Nostos/switcher.log`. A burst of presses collapses behind a
+slow switch into one replay, so only the switches that ran are logged. Each
+entry has the app round trip
 (`totalMs`), the extension's Chrome API phases
 (`extensionPhases.get`/`focus`/`activate`), and whether the target tab
 needed restoring (`discarded`). The file rotates to `switcher.log.1` at
@@ -214,7 +227,10 @@ groups contiguous, as in Chrome's tab strip), one per line, with `*` on the
 active tab and a number that the tab commands accept. Lines annotate group
 membership and tab state, for example `  2  [Work] Docs (docs.google.com)
 [pinned]`. `list --mru` switches to most-recently-used order; `switch --mru`
-interprets its list numbers the same way. `list --json` prints the full
+interprets its list numbers the same way. `switch` activates the tab without
+raising Chrome, so scripts can change the active tab without interrupting
+what you are doing; pass `--focus` to bring Chrome forward. `list --json`
+prints the full
 snapshot for scripts: a flat `tabs` array with every field, plus the `groups`
 those tabs reference, using the shape documented under [Message
 interface](#message-interface). Tab ids in that output are the unambiguous

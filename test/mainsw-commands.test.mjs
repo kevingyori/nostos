@@ -59,7 +59,9 @@ function createHarness({ windows = [1], tabs = [], groups = [] } = {}) {
     })),
     groups: groups.map((group) => ({ ...group })),
     nextGroupId:
-      groups.reduce((largest, group) => Math.max(largest, group.id), 0) + 1
+      groups.reduce((largest, group) => Math.max(largest, group.id), 0) + 1,
+    focusedWindows: [],
+    activatedTabs: []
   };
 
   function reindex(windowId) {
@@ -127,6 +129,9 @@ function createHarness({ windows = [1], tabs = [], groups = [] } = {}) {
         }
         if (changes.active !== undefined) {
           tab.active = changes.active;
+          if (changes.active) {
+            state.activatedTabs.push(id);
+          }
         }
         return Promise.resolve(tab);
       },
@@ -293,7 +298,10 @@ function createHarness({ windows = [1], tabs = [], groups = [] } = {}) {
           ? Promise.resolve({ id })
           : Promise.reject(new Error(`No window with id: ${id}.`));
       },
-      update() {
+      update(id, changes) {
+        if (changes?.focused === true) {
+          state.focusedWindows.push(id);
+        }
         return Promise.resolve({});
       },
       onCreated: event(),
@@ -905,4 +913,115 @@ test("move-group moves a whole group and reports its position", async () => {
   });
   assert.equal(badIndex.ok, false);
   assert.equal(badIndex.error.code, "invalid-message");
+});
+
+test("successful commands bypass the passive snapshot delay", async () => {
+  const harness = createHarness({
+    windows: [1],
+    tabs: [{ id: 1, windowId: 1, index: 0, active: true }]
+  });
+  const sourceId = await loadExtension(harness);
+  await waitFor(() =>
+    harness.sent.some((message) => message.type === "tabs-snapshot")
+  );
+  const before = harness.sent.filter(
+    (message) => message.type === "tabs-snapshot"
+  ).length;
+
+  // Record the timers the service worker schedules while the command runs,
+  // but drive the test itself with the real timers so only the extension's
+  // delays show up.
+  const realSetTimeout = globalThis.setTimeout;
+  const delays = [];
+  globalThis.setTimeout = (callback, delay, ...args) => {
+    delays.push(delay);
+    return realSetTimeout(callback, delay, ...args);
+  };
+  const waitWithRealTimers = async (predicate) => {
+    const deadline = Date.now() + 2_000;
+    while (!predicate()) {
+      if (Date.now() > deadline) {
+        throw new Error("Timed out waiting for the refreshed snapshot.");
+      }
+      await new Promise((resolve) => realSetTimeout(resolve, 5));
+    }
+  };
+  try {
+    harness.portMessage.emit({
+      type: "update-tabs",
+      requestId: "req-refresh-1",
+      sourceId,
+      tabIds: [1],
+      changes: { pinned: true }
+    });
+    await waitWithRealTimers(() =>
+      harness.sent.some(
+        (message) =>
+          message.type === "command-result" &&
+          message.requestId === "req-refresh-1"
+      )
+    );
+    await waitWithRealTimers(
+      () =>
+        harness.sent.filter((message) => message.type === "tabs-snapshot").length >
+        before
+    );
+  } finally {
+    globalThis.setTimeout = realSetTimeout;
+  }
+
+  assert.ok(
+    delays.some((delay) => delay < 35),
+    `expected the refresh before the 35ms passive delay, saw timers ${delays.join(", ")}`
+  );
+});
+
+test("activate-tab honors focusWindow", async () => {
+  const harness = createHarness({
+    windows: [1],
+    tabs: [
+      { id: 7, windowId: 1, index: 0, active: false },
+      { id: 8, windowId: 1, index: 1, active: false }
+    ]
+  });
+  const sourceId = await loadExtension(harness);
+
+  const focused = await sendCommand(harness, {
+    type: "activate-tab",
+    requestId: "req-focus",
+    sourceId,
+    tabId: 7,
+    windowId: 1
+  });
+  assert.equal(focused.ok, true);
+  assert.deepEqual(harness.state.focusedWindows, [1]);
+  assert.equal(typeof focused.result.timings.focus, "number");
+
+  const background = await sendCommand(harness, {
+    type: "activate-tab",
+    requestId: "req-background",
+    sourceId,
+    tabId: 8,
+    windowId: 1,
+    focusWindow: false
+  });
+  assert.equal(background.ok, true);
+  assert.deepEqual(
+    harness.state.focusedWindows,
+    [1],
+    "focusWindow false must not ask Chrome to raise the window"
+  );
+  assert.deepEqual(harness.state.activatedTabs, [7, 8]);
+  assert.equal("focus" in background.result.timings, false);
+
+  const invalid = await sendCommand(harness, {
+    type: "activate-tab",
+    requestId: "req-bad-focus",
+    sourceId,
+    tabId: 7,
+    windowId: 1,
+    focusWindow: "yes"
+  });
+  assert.equal(invalid.ok, false);
+  assert.equal(invalid.error.code, "invalid-message");
 });

@@ -1,8 +1,11 @@
 const NATIVE_HOST_NAME = "com.nostos.switcher";
-const EXTENSION_VERSION = chrome.runtime.getManifest?.().version ?? "4.6.0";
+const EXTENSION_VERSION = chrome.runtime.getManifest?.().version ?? "4.6.3";
 const PROTOCOL_VERSION = 1;
 const MAX_IN_FLIGHT_COMMANDS = 64;
 const SNAPSHOT_DELAY_MS = 35;
+// Refreshes that answer a successful command feed the CLI's read-your-writes
+// wait, so they must not sit behind the passive coalescing delay.
+const COMMAND_SNAPSHOT_DELAY_MS = 1;
 const CAPTURE_DELAY_MS = 750;
 const CAPTURE_EARLY_DELAY_MS = 200;
 const CAPTURE_MIN_INTERVAL_MS = 550;
@@ -45,6 +48,7 @@ let nativePort = null;
 let snapshotTimer = null;
 let snapshotInFlight = false;
 let snapshotRequested = false;
+let snapshotUrgent = false;
 let hasSentSnapshot = false;
 let snapshotTabIds = new Set();
 let reconnectTimer = null;
@@ -218,13 +222,16 @@ async function sendSnapshot() {
     return;
   }
 
+  const startedAt = performance.now();
   snapshotInFlight = true;
   try {
+    const queryStartedAt = performance.now();
     const [tabs, activeTabs, groups] = await Promise.all([
       chrome.tabs.query({}),
       chrome.tabs.query({ active: true, lastFocusedWindow: true }),
       queryTabGroups()
     ]);
+    const queryMs = Math.round(performance.now() - queryStartedAt);
     if (nativePort !== port) {
       return;
     }
@@ -251,7 +258,14 @@ async function sendSnapshot() {
           tab,
           index < PREVIEW_TAB_LIMIT ? previewCache.get(tab.id) : null
         )
-      )
+      ),
+      // Diagnostics: how long the snapshot itself took to build, so a slow
+      // refresh can be told apart from slow Chrome queries or transport.
+      timings: {
+        query: queryMs,
+        serialize: Math.round(performance.now() - queryStartedAt) - queryMs,
+        total: Math.round(performance.now() - startedAt)
+      }
     });
     revision += 1;
     snapshotTabIds = new Set(snapshotTabs.map((tab) => tab.id));
@@ -269,21 +283,31 @@ async function sendSnapshot() {
   }
 }
 
-function scheduleSnapshot() {
+function scheduleSnapshot(options = {}) {
+  const urgent = options.urgent === true;
   if (!nativePort || !connectionReady) {
     return;
   }
 
   snapshotRequested = true;
-  if (snapshotTimer !== null || snapshotInFlight) {
+  snapshotUrgent = snapshotUrgent || urgent;
+  if (snapshotInFlight) {
     return;
+  }
+  if (snapshotTimer !== null) {
+    // A pending passive timer is enough unless an urgent request is waiting.
+    if (!snapshotUrgent) {
+      return;
+    }
+    clearTimeout(snapshotTimer);
   }
 
   snapshotTimer = setTimeout(() => {
     snapshotTimer = null;
     snapshotRequested = false;
+    snapshotUrgent = false;
     void sendSnapshot();
-  }, SNAPSHOT_DELAY_MS);
+  }, snapshotUrgent ? COMMAND_SNAPSHOT_DELAY_MS : SNAPSHOT_DELAY_MS);
 }
 
 function sendTabPreview(port, tabId, preview) {
@@ -675,6 +699,16 @@ async function executeActivateTab(command) {
       error: invalidMessage("\"windowId\" must be a window id.")
     };
   }
+  if (
+    command.focusWindow !== undefined
+    && typeof command.focusWindow !== "boolean"
+  ) {
+    return {
+      ok: false,
+      error: invalidMessage("\"focusWindow\" must be a boolean.")
+    };
+  }
+  const focusWindow = command.focusWindow !== false;
 
   const startedAt = performance.now();
   try {
@@ -689,22 +723,29 @@ async function executeActivateTab(command) {
       discarded = tab.discarded === true;
     }
 
-    const focusStartedAt = performance.now();
-    await chrome.windows.update(windowId, { focused: true });
-    const focusMs = Math.round(performance.now() - focusStartedAt);
+    // Scripts drive the CLI without raising Chrome; focusWindow defaults to
+    // true so the switcher popup still brings the selected window forward.
+    let focusMs;
+    if (focusWindow) {
+      const focusStartedAt = performance.now();
+      await chrome.windows.update(windowId, { focused: true });
+      focusMs = Math.round(performance.now() - focusStartedAt);
+    }
 
     const activateStartedAt = performance.now();
     await chrome.tabs.update(command.tabId, { active: true });
     const activateMs = Math.round(performance.now() - activateStartedAt);
 
+    const timings = {};
+    if (focusMs !== undefined) {
+      timings.focus = focusMs;
+    }
+    timings.activate = activateMs;
+    timings.total = Math.round(performance.now() - startedAt);
     const result = {
       tabId: command.tabId,
       windowId,
-      timings: {
-        focus: focusMs,
-        activate: activateMs,
-        total: Math.round(performance.now() - startedAt)
-      }
+      timings
     };
     if (getMs !== undefined) {
       result.timings.get = getMs;
@@ -1478,7 +1519,7 @@ async function processCommandQueue() {
           outcome.error
         );
         if (outcome.ok && entry.command.type !== "activate-tab") {
-          scheduleSnapshot();
+          scheduleSnapshot({ urgent: true });
         }
       } catch (error) {
         console.error(

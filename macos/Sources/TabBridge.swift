@@ -44,6 +44,13 @@ final class TabBridge {
         let startedAt: DispatchTime
     }
 
+    /// One switcher activation that has not been sent yet. Only the newest
+    /// activation per source is kept while an earlier switch is unanswered.
+    private struct PendingActivation {
+        let tabId: Int
+        let windowId: Int?
+    }
+
     private final class Client {
         let source: DispatchSourceRead
         var writeSource: DispatchSourceWrite?
@@ -92,6 +99,8 @@ final class TabBridge {
     private var updateSequence = 0
     private var pendingRequests: [String: PendingCommand] = [:]
     private var pendingBySource: [String: Int] = [:]
+    private var inFlightActivationSources: Set<String> = []
+    private var queuedActivationsBySource: [String: PendingActivation] = [:]
     private var lastRevisions: [String: Int] = [:]
     private var latestPreviews: [Int: TabPreview] = [:]
     private var latestFavicons: [Int: TabFavicon] = [:]
@@ -157,7 +166,7 @@ final class TabBridge {
 
     func activate(tabId: Int, windowId: Int?) {
         queue.async { [weak self] in
-            self?.dispatchActivation(tabId: tabId, windowId: windowId)
+            self?.requestActivation(tabId: tabId, windowId: windowId)
         }
     }
 
@@ -173,6 +182,8 @@ final class TabBridge {
             clients.removeAll()
             pendingRequests.removeAll()
             pendingBySource.removeAll()
+            inFlightActivationSources.removeAll()
+            queuedActivationsBySource.removeAll()
             sourceClientDescriptor = nil
             unlink(socketPath)
         }
@@ -576,42 +587,105 @@ final class TabBridge {
         )
     }
 
-    private func dispatchActivation(tabId: Int, windowId: Int?) {
+    /// Queues one switcher activation. While an earlier switch from the same
+    /// source is unanswered, presses collapse into the newest target: when
+    /// Chrome catches up, a burst replays once instead of once per press, so
+    /// a slow activation cannot pile up a queue of stale switches.
+    private func requestActivation(tabId: Int, windowId: Int?) {
         guard let sourceDescriptor = sourceClientDescriptor,
               let source = clients[sourceDescriptor],
-              let sourceId = source.sourceId,
+              let sourceId = source.sourceId else {
+            recordDroppedActivation(tabId)
+            return
+        }
+
+        let activation = PendingActivation(tabId: tabId, windowId: windowId)
+        guard !inFlightActivationSources.contains(sourceId) else {
+            queuedActivationsBySource[sourceId] = activation
+            return
+        }
+        dispatchActivation(
+            activation,
+            to: sourceDescriptor,
+            sourceId: sourceId
+        )
+    }
+
+    private func dispatchActivation(
+        _ activation: PendingActivation,
+        to sourceDescriptor: Int32,
+        sourceId: String
+    ) {
+        guard clients[sourceDescriptor]?.sourceId == sourceId,
               (pendingBySource[sourceId] ?? 0)
                 < ProtocolVersion.maxInFlightCommands else {
-            switchLog.record([
-                "tabId": tabId,
-                "ok": false,
-                "command": "activate-tab",
-                "error": [
-                    "code": "source-disconnected",
-                    "message": "The switch was dropped because Chrome is not connected."
-                ]
-            ])
+            recordDroppedActivation(activation.tabId)
             return
         }
         let request = ActivateTab(
-            tabId: tabId,
-            windowId: windowId,
+            tabId: activation.tabId,
+            windowId: activation.windowId,
             requestId: UUID().uuidString,
             sourceId: sourceId
         )
         guard let payload = try? encoder.encode(request) else {
             return
         }
+        inFlightActivationSources.insert(sourceId)
         dispatch(
             requestId: request.requestId,
             command: "activate-tab",
             payload: payload,
-            tabId: tabId,
+            tabId: activation.tabId,
             origin: nil,
             originDescriptor: nil,
             sourceDescriptor: sourceDescriptor,
             sourceId: sourceId
         )
+    }
+
+    /// Clears the in-flight switch and applies the newest queued one. A
+    /// queued switch that asks for the tab that just activated is redundant
+    /// once the in-flight command succeeded; after a failure it is replayed.
+    private func completeActivation(
+        sourceId: String,
+        activatedTabId: Int?,
+        ok: Bool
+    ) {
+        inFlightActivationSources.remove(sourceId)
+        guard let activation = queuedActivationsBySource.removeValue(
+            forKey: sourceId
+        ) else {
+            return
+        }
+        if ok, activation.tabId == activatedTabId {
+            return
+        }
+        guard let sourceDescriptor = sourceClientDescriptor,
+              let source = clients[sourceDescriptor],
+              source.sourceId == sourceId else {
+            recordDroppedActivation(activation.tabId)
+            return
+        }
+        dispatchActivation(
+            activation,
+            to: sourceDescriptor,
+            sourceId: sourceId
+        )
+    }
+
+    /// A switcher activation that never reached Chrome because there was no
+    /// source, the source was saturated, or it disconnected while queued.
+    private func recordDroppedActivation(_ tabId: Int) {
+        switchLog.record([
+            "tabId": tabId,
+            "ok": false,
+            "command": "activate-tab",
+            "error": [
+                "code": "source-disconnected",
+                "message": "The switch was dropped because Chrome is not connected."
+            ]
+        ])
     }
 
     private func dispatch(
@@ -661,6 +735,11 @@ final class TabBridge {
         }
         if pending.originDescriptor == nil, pending.tabId != nil {
             logSwitch(pending, result: result)
+            completeActivation(
+                sourceId: pending.sourceId,
+                activatedTabId: pending.tabId,
+                ok: result.ok
+            )
         }
     }
 
@@ -804,6 +883,10 @@ final class TabBridge {
                 (pendingBySource[sourceId] ?? 1) - 1
             )
         }
+        if let queued = queuedActivationsBySource.removeValue(forKey: sourceId) {
+            recordDroppedActivation(queued.tabId)
+        }
+        inFlightActivationSources.remove(sourceId)
         pendingBySource.removeValue(forKey: sourceId)
 
         guard sourceClientDescriptor == descriptor else {

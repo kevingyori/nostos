@@ -330,7 +330,7 @@ speak the socket directly send the same JSON.
 
 | Command | Fields | Result |
 | --- | --- | --- |
-| `activate-tab` | `tabId`, `windowId?` | `{ windowId, discarded?, timings }` |
+| `activate-tab` | `tabId`, `windowId?`, `focusWindow?` | `{ windowId, discarded?, timings }` |
 | `close-tabs` | `tabIds` | `{ tabs: [per-tab] }` |
 | `move-tabs` | `tabIds`, `destination: { windowId?, index? }` | `{ tabs: [per-tab with observed state] }` |
 | `move-group` | `groupId`, `expectedWindowId`, `index` | `{ groupId, windowId, index, changed }` |
@@ -350,6 +350,13 @@ omits `discarded` and `timings.get`. Without `windowId`, the producer resolves
 the window through a tab lookup and reports `discarded`. A stale `windowId`
 can focus an empty or wrong window before the activation fails, so clients
 must send the id from a recent snapshot.
+
+`focusWindow` defaults to true. A caller that must not disturb the user's
+frontmost app sends `focusWindow: false`; the producer then activates the tab
+in place without raising its window, and `timings.focus` is omitted. The
+CLI's `switch` sends false unless `--focus` is passed, so scripts can change
+which tab is active without Chrome stealing focus; the menu-bar switcher
+keeps the default because selecting a tab there means going to it.
 
 ### Per-tab items
 

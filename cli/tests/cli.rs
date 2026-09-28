@@ -1716,3 +1716,56 @@ fn move_group_needs_an_index() {
     assert_eq!(stdout, "");
     assert!(stderr.contains("needs --index"), "{stderr}");
 }
+
+#[test]
+fn switch_activates_in_place_without_raising_chrome() {
+    let socket = TempSocket::new();
+    let app = FakeApp::start(&socket.path);
+    let cli = start_cli(&["switch", "2"], &socket.path, &[]);
+    let mut client = app.accept();
+    client.expect_hello();
+    client.send(&snapshot());
+
+    let request = client.expect_activate_tab(9);
+    assert_eq!(
+        request["focusWindow"], false,
+        "switch must not raise Chrome unless asked"
+    );
+    client.send(&json!({
+        "type": "command-result",
+        "requestId": request["requestId"],
+        "command": "activate-tab",
+        "sourceId": "source-1",
+        "ok": true,
+        "result": {}
+    }));
+
+    let (code, stdout, stderr) = cli.wait();
+    assert_eq!(code, 0);
+    assert_eq!(stderr, "");
+    assert_eq!(stdout, "Switched to GitHub (github.com)\n");
+}
+
+#[test]
+fn switch_focus_flag_raises_chrome() {
+    let socket = TempSocket::new();
+    let app = FakeApp::start(&socket.path);
+    let cli = start_cli(&["switch", "2", "--focus"], &socket.path, &[]);
+    let mut client = app.accept();
+    client.expect_hello();
+    client.send(&snapshot());
+
+    let request = client.expect_activate_tab(9);
+    assert_eq!(request["focusWindow"], true);
+    client.send(&json!({
+        "type": "command-result",
+        "requestId": request["requestId"],
+        "command": "activate-tab",
+        "sourceId": "source-1",
+        "ok": true,
+        "result": {}
+    }));
+
+    let (code, _, _) = cli.wait();
+    assert_eq!(code, 0);
+}

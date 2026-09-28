@@ -55,6 +55,16 @@ pub struct Snapshot {
     pub source_id: Option<String>,
     pub profile_id: String,
     pub revision: i64,
+    /// Diagnostics from the extension; absent on older builds.
+    pub timings: Option<SnapshotTimings>,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Deserialize)]
+pub struct SnapshotTimings {
+    pub query: Option<f64>,
+    pub serialize: Option<f64>,
+    pub total: Option<f64>,
 }
 
 #[allow(dead_code)]

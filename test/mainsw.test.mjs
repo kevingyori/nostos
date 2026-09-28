@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
 import test from "node:test";
 
 function event() {
@@ -209,9 +210,9 @@ test("service worker sends hello, MRU snapshots with identity, and command resul
   assert.equal(hello.role, "producer");
   assert.deepEqual(hello.protocol, { min: 1, max: 1 });
   assert.equal(hello.client.name, "nostos-extension");
-  assert.equal(hello.client.version, "4.6.0");
+  assert.equal(hello.client.version, "4.6.3");
   assert.equal(hello.client.instanceId, hello.source.sourceId);
-  assert.equal(hello.source.extensionVersion, "4.6.0");
+  assert.equal(hello.source.extensionVersion, "4.6.3");
   assert.equal(typeof hello.source.profileId, "string");
   assert.equal(storage.values.get("profileId"), hello.source.profileId);
   assert.deepEqual(hello.publish, [
@@ -882,5 +883,21 @@ test("a preview captured while loading is replaced once the page settles", async
     harness.captures.length,
     3,
     "Once the page has settled, the preview must not be captured again."
+  );
+});
+
+test("the extension version fallback matches the manifest", async () => {
+  const manifest = JSON.parse(
+    await readFile(new URL("../manifest.json", import.meta.url), "utf8")
+  );
+  const source = await readFile(new URL("../mainsw.js", import.meta.url), "utf8");
+  const match = source.match(
+    /const EXTENSION_VERSION = chrome\.runtime\.getManifest\?\.\(\)\.version \?\? "([^"]+)"/
+  );
+  assert.ok(match, "mainsw.js must declare an EXTENSION_VERSION fallback");
+  assert.equal(
+    match[1],
+    manifest.version,
+    "Bump manifest.json and the mainsw.js fallback together so nostos status reports the loaded build."
   );
 });

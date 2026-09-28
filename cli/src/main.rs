@@ -1,11 +1,12 @@
 mod bridge;
 mod protocol;
+mod trace;
 
 use std::collections::HashMap;
 use std::env;
 use std::io::Write;
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
@@ -22,7 +23,7 @@ const HELP: &str = r#"Nostos tab switcher
 
 Usage:
   nostos list [--mru] [--json]
-  nostos switch <selector> [--mru] [--id]
+  nostos switch <selector> [--mru] [--id] [--focus]
   nostos close <selector>...
   nostos move <selector>... [--window <id>] [--index <n>]
   nostos move-group <name|id> --index <n>
@@ -40,7 +41,7 @@ Usage:
 
 Commands:
   list                 List open tabs grouped by window in sidebar order
-  switch <selector>    Activate a tab
+  switch <selector>    Activate a tab without raising Chrome
   close                Close tabs
   move                 Move tabs within or across windows
   move-group           Move a whole group to a position in the tab strip
@@ -65,6 +66,8 @@ Options:
   --id                 Treat every selector as a tab id. Always use --id
                        when passing ids read from "list --json", since a
                        number that is a valid list number selects by position
+  --focus              Bring Chrome to the front when switching; by default
+                       the tab is activated in place without raising Chrome
   --window <id>        Destination window for "move"
   --index <n>          Destination position for "move" or "move-group"
   --color <color>      Group color: grey, blue, red, yellow, green, pink,
@@ -151,6 +154,7 @@ enum Command {
         selector: String,
         force_id: bool,
         mru: bool,
+        focus: bool,
     },
     Close {
         selectors: Vec<String>,
@@ -258,6 +262,19 @@ fn write_stderr(output: &str) -> Result<()> {
 }
 
 fn run(args: &[String]) -> Result<()> {
+    let started = Instant::now();
+    let result = dispatch(args);
+    if trace::enabled() {
+        trace::line(&format!(
+            "{:<16}{:>8.2} ms",
+            "total",
+            started.elapsed().as_secs_f64() * 1000.0
+        ));
+    }
+    result
+}
+
+fn dispatch(args: &[String]) -> Result<()> {
     match parse_args(args)? {
         Command::Help => write_stdout(HELP),
         Command::Version => run_version(),
@@ -267,7 +284,8 @@ fn run(args: &[String]) -> Result<()> {
             selector,
             force_id,
             mru,
-        } => run_switch(&selector, force_id, mru),
+            focus,
+        } => run_switch(&selector, force_id, mru, focus),
         Command::Close {
             selectors,
             force_id,
@@ -437,11 +455,13 @@ fn parse_status(args: &[String]) -> Result<Command> {
 fn parse_switch(args: &[String]) -> Result<Command> {
     let mut force_id = false;
     let mut mru = false;
+    let mut focus = false;
     let mut selectors: Vec<String> = Vec::new();
     for arg in args {
         match arg.as_str() {
             "--id" => force_id = true,
             "--mru" => mru = true,
+            "--focus" => focus = true,
             _ if arg.starts_with('-') => {
                 return Err(CliError::new(format!(
                     "Unknown option for \"switch\": {arg}"
@@ -459,6 +479,7 @@ fn parse_switch(args: &[String]) -> Result<Command> {
         selector: selectors.remove(0),
         force_id,
         mru,
+        focus,
     })
 }
 
@@ -835,14 +856,25 @@ fn run_status(json: bool) -> Result<()> {
 fn run_list(json: bool, mru: bool) -> Result<()> {
     let timeout = command_timeout();
     let mut bridge = Bridge::connect(&socket_path()?, timeout)?;
+    let mut mark;
     let snapshot = bridge.take_snapshot(timeout)?;
+    mark = Instant::now();
+    trace::line(&format!(
+        "snapshot: {} tabs, {} bytes",
+        snapshot.parsed.tabs.len(),
+        snapshot.line.len()
+    ));
     if json {
         let raw = snapshot_with_positions(snapshot)?;
+        trace::phase(&mut mark, "positions");
         let output = serde_json::to_string_pretty(&raw)
             .map_err(|error| CliError::new(format!("Could not encode the snapshot: {error}")))?;
+        trace::phase(&mut mark, "pretty");
         write_stdout(&format!("{output}\n"))?;
+        trace::phase(&mut mark, "write");
     } else {
         print_tabs(&snapshot, mru)?;
+        trace::phase(&mut mark, "render+write");
     }
     Ok(())
 }
@@ -879,12 +911,15 @@ fn snapshot_with_positions(snapshot: ConnectedSnapshot) -> Result<Value> {
     Ok(raw)
 }
 
-fn run_switch(selector: &str, force_id: bool, mru: bool) -> Result<()> {
+fn run_switch(selector: &str, force_id: bool, mru: bool, focus: bool) -> Result<()> {
     let timeout = command_timeout();
     let mut bridge = Bridge::connect(&socket_path()?, timeout)?;
+    let mut mark;
     let resolved = {
         let snapshot = bridge.wait_for_snapshot(timeout)?;
+        mark = Instant::now();
         let tab = resolve_tab(snapshot, selector, force_id, mru)?;
+        trace::phase(&mut mark, "resolve");
         ResolvedTab {
             id: tab.id,
             window_id: tab.window_id,
@@ -892,9 +927,15 @@ fn run_switch(selector: &str, force_id: bool, mru: bool) -> Result<()> {
             host: display_host(&tab.url),
         }
     };
+    // Scripts usually call switch precisely because they do not want Chrome to
+    // interrupt whatever the user is doing; --focus restores the raise.
     let outcome = bridge.run_command(
         "activate-tab",
-        json!({ "tabId": resolved.id, "windowId": resolved.window_id }),
+        json!({
+            "tabId": resolved.id,
+            "windowId": resolved.window_id,
+            "focusWindow": focus,
+        }),
         timeout,
     )?;
     ensure_command_ok(&outcome)?;
@@ -902,6 +943,7 @@ fn run_switch(selector: &str, force_id: bool, mru: bool) -> Result<()> {
         "Switched to {} ({})\n",
         resolved.title, resolved.host
     ))?;
+    trace::phase(&mut mark, "output");
     Ok(())
 }
 
@@ -915,10 +957,13 @@ fn connect_and_resolve(
 ) -> Result<(Bridge, Vec<SelectedTab>, Duration)> {
     let timeout = command_timeout();
     let mut bridge = Bridge::connect(&socket_path()?, timeout)?;
+    let mut mark;
     let selected = {
         let snapshot = bridge.wait_for_snapshot(timeout)?;
+        mark = Instant::now();
         resolve_selectors(snapshot, selectors, force_id)?
     };
+    trace::phase(&mut mark, "resolve");
     Ok((bridge, selected, timeout))
 }
 

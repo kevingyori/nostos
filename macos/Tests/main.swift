@@ -658,6 +658,35 @@ private func waitForSnapshot(
     return snapshot
 }
 
+private func switchLogEntries(
+    _ log: SwitchLog,
+    count: Int,
+    timeout: TimeInterval = 1
+) throws -> [[String: Any]] {
+    let deadline = Date().addingTimeInterval(timeout)
+    while Date() < deadline {
+        if let contents = try? String(contentsOf: log.logFileURL, encoding: .utf8) {
+            let lines = contents.split(separator: "\n")
+            if lines.count >= count {
+                return try lines.map { line in
+                    guard let entry = try JSONSerialization.jsonObject(
+                        with: Data(line.utf8)
+                    ) as? [String: Any] else {
+                        throw TestFailure(
+                            description: "Switch log entries must be JSON objects."
+                        )
+                    }
+                    return entry
+                }
+            }
+        }
+        RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+    }
+    throw TestFailure(
+        description: "Timed out waiting for \(count) switch log entries."
+    )
+}
+
 private func testBridgeServesV1ToolClients() throws {
     let socketPath = "/tmp/nostos-swift-tool-\(getpid()).sock"
     defer {
@@ -1277,6 +1306,281 @@ private func testBridgeLogsSwitcherActivations() throws {
     )
 }
 
+private func testBridgeCoalescesRapidSwitcherActivations() throws {
+    let socketPath = "/tmp/nostos-swift-coalesce-\(getpid()).sock"
+    defer {
+        try? FileManager.default.removeItem(atPath: socketPath)
+    }
+    let directory = FileManager.default.temporaryDirectory
+        .appendingPathComponent("nostos-bridge-coalesce-\(UUID().uuidString)")
+    defer {
+        try? FileManager.default.removeItem(at: directory)
+    }
+
+    let log = SwitchLog(directoryURL: directory)
+    let bridge = TabBridge(socketPath: socketPath, switchLog: log)
+    var receivedSnapshot: TabsSnapshot?
+    bridge.onSnapshot = { receivedSnapshot = $0 }
+    try bridge.start()
+    defer { bridge.stop() }
+
+    let host = try connectClient(to: socketPath)
+    defer { Darwin.close(host) }
+    try sendMessage(producerHello(sourceId: "source-1"), to: host)
+    _ = try readMessage(HelloResultMessage.self, from: host)
+    try sendMessage(
+        TabsSnapshot(
+            type: "tabs-snapshot",
+            sourceId: "source-1",
+            profileId: "profile-1",
+            revision: 1,
+            generatedAt: 1,
+            activeTabId: 1,
+            tabs: [
+                tab(id: 1, active: true),
+                tab(id: 2),
+                tab(id: 3),
+                tab(id: 4),
+                tab(id: 5)
+            ]
+        ),
+        to: host
+    )
+    _ = try waitForSnapshot(receivedSnapshot)
+
+    bridge.activate(tabId: 2, windowId: 1)
+    guard let first = try readMessage(ActivateTab.self, from: host) else {
+        throw TestFailure(
+            description: "Bridge must dispatch the first activation."
+        )
+    }
+    try expect(first.tabId == 2, "The first activation must reach Chrome.")
+
+    // A burst while the first switch is unanswered keeps only the newest
+    // target instead of forwarding every press.
+    bridge.activate(tabId: 3, windowId: 1)
+    bridge.activate(tabId: 4, windowId: 1)
+    bridge.activate(tabId: 5, windowId: 1)
+    let waiting = try readLine(from: host, timeout: 0.3)
+    try expect(
+        waiting == nil,
+        "Queued activations must wait for the in-flight switch."
+    )
+
+    try sendMessage(
+        CommandResult(
+            requestId: first.requestId,
+            command: "activate-tab",
+            sourceId: "source-1",
+            ok: true,
+            result: .object(["tabId": .number(2)])
+        ),
+        to: host
+    )
+    guard let replay = try readMessage(ActivateTab.self, from: host) else {
+        throw TestFailure(
+            description: "Bridge must replay the newest queued activation."
+        )
+    }
+    try expect(
+        replay.tabId == 5 && replay.windowId == 1,
+        "Only the newest activation of a burst must replay."
+    )
+    try sendMessage(
+        CommandResult(
+            requestId: replay.requestId,
+            command: "activate-tab",
+            sourceId: "source-1",
+            ok: true,
+            result: .object(["tabId": .number(5)])
+        ),
+        to: host
+    )
+    let drained = try readLine(from: host, timeout: 0.3)
+    try expect(
+        drained == nil,
+        "Superseded activations must not be replayed."
+    )
+
+    let entries = try switchLogEntries(log, count: 2)
+    try expect(
+        entries.count == 2
+            && entries[0]["tabId"] as? Int == 2
+            && entries[1]["tabId"] as? Int == 5,
+        "The switch log must record only the switches that ran."
+    )
+}
+
+private func testBridgeSkipsRedundantAndDropsQueuedActivations() throws {
+    let socketPath = "/tmp/nostos-swift-dedupe-\(getpid()).sock"
+    defer {
+        try? FileManager.default.removeItem(atPath: socketPath)
+    }
+    let directory = FileManager.default.temporaryDirectory
+        .appendingPathComponent("nostos-bridge-dedupe-\(UUID().uuidString)")
+    defer {
+        try? FileManager.default.removeItem(at: directory)
+    }
+
+    let log = SwitchLog(directoryURL: directory)
+    let bridge = TabBridge(socketPath: socketPath, switchLog: log)
+    var receivedSnapshot: TabsSnapshot?
+    bridge.onSnapshot = { receivedSnapshot = $0 }
+    try bridge.start()
+    defer { bridge.stop() }
+
+    let host = try connectClient(to: socketPath)
+    try sendMessage(producerHello(sourceId: "source-1"), to: host)
+    _ = try readMessage(HelloResultMessage.self, from: host)
+    try sendMessage(
+        TabsSnapshot(
+            type: "tabs-snapshot",
+            sourceId: "source-1",
+            profileId: "profile-1",
+            revision: 1,
+            generatedAt: 1,
+            activeTabId: 1,
+            tabs: (1...5).map { tab(id: $0, active: $0 == 1) }
+        ),
+        to: host
+    )
+    _ = try waitForSnapshot(receivedSnapshot)
+
+    // A repeated press for the tab that is already activating needs no
+    // replay once the in-flight switch succeeds.
+    bridge.activate(tabId: 2, windowId: 1)
+    guard let first = try readMessage(ActivateTab.self, from: host) else {
+        throw TestFailure(
+            description: "Bridge must dispatch the first activation."
+        )
+    }
+    try expect(first.tabId == 2, "The first activation must reach Chrome.")
+    bridge.activate(tabId: 2, windowId: 1)
+    try sendMessage(
+        CommandResult(
+            requestId: first.requestId,
+            command: "activate-tab",
+            sourceId: "source-1",
+            ok: true,
+            result: .object(["tabId": .number(2)])
+        ),
+        to: host
+    )
+    let redundant = try readLine(from: host, timeout: 0.3)
+    try expect(
+        redundant == nil,
+        "A redundant activation must not replay after success."
+    )
+
+    // A failed switch replays the newest queued target.
+    bridge.activate(tabId: 3, windowId: 1)
+    guard let failing = try readMessage(ActivateTab.self, from: host) else {
+        throw TestFailure(
+            description: "Bridge must dispatch the failing activation."
+        )
+    }
+    try expect(failing.tabId == 3, "The failing activation must reach Chrome.")
+    bridge.activate(tabId: 3, windowId: 1)
+    try sendMessage(
+        CommandResult(
+            requestId: failing.requestId,
+            command: "activate-tab",
+            sourceId: "source-1",
+            ok: false,
+            error: ProtocolFailure.tabNotFound("No tab with id 3.")
+        ),
+        to: host
+    )
+    guard let retry = try readMessage(ActivateTab.self, from: host) else {
+        throw TestFailure(
+            description: "Bridge must replay the queued activation after a failure."
+        )
+    }
+    try expect(
+        retry.tabId == 3,
+        "A queued activation must replay after a failed switch."
+    )
+    try sendMessage(
+        CommandResult(
+            requestId: retry.requestId,
+            command: "activate-tab",
+            sourceId: "source-1",
+            ok: true,
+            result: .object(["tabId": .number(3)])
+        ),
+        to: host
+    )
+    let settled = try readLine(from: host, timeout: 0.3)
+    try expect(
+        settled == nil,
+        "A successful replay must not trigger more activations."
+    )
+
+    // A switch still queued when Chrome disconnects is dropped, and the
+    // bridge recovers when a new source connects.
+    bridge.activate(tabId: 4, windowId: 1)
+    guard let inFlight = try readMessage(ActivateTab.self, from: host) else {
+        throw TestFailure(
+            description: "Bridge must dispatch the last activation."
+        )
+    }
+    try expect(inFlight.tabId == 4, "The last activation must reach Chrome.")
+    bridge.activate(tabId: 5, windowId: 1)
+    Darwin.close(host)
+
+    let entries = try switchLogEntries(log, count: 5)
+    try expect(
+        entries.count == 5
+            && entries[3]["tabId"] as? Int == 4
+            && (entries[3]["error"] as? [String: Any])?["code"]
+                as? String == "outcome-unknown"
+            && entries[4]["tabId"] as? Int == 5
+            && (entries[4]["error"] as? [String: Any])?["code"]
+                as? String == "source-disconnected",
+        "Disconnecting must close out the in-flight switch and drop the queued one."
+    )
+
+    let nextHost = try connectClient(to: socketPath)
+    defer { Darwin.close(nextHost) }
+    try sendMessage(producerHello(sourceId: "source-2"), to: nextHost)
+    _ = try readMessage(HelloResultMessage.self, from: nextHost)
+    receivedSnapshot = nil
+    try sendMessage(
+        TabsSnapshot(
+            type: "tabs-snapshot",
+            sourceId: "source-2",
+            profileId: "profile-1",
+            revision: 1,
+            generatedAt: 2,
+            activeTabId: 1,
+            tabs: (1...5).map { tab(id: $0, active: $0 == 1) }
+        ),
+        to: nextHost
+    )
+    _ = try waitForSnapshot(receivedSnapshot)
+
+    bridge.activate(tabId: 2, windowId: 1)
+    guard let recovered = try readMessage(ActivateTab.self, from: nextHost) else {
+        throw TestFailure(
+            description: "Bridge must activate through a new source."
+        )
+    }
+    try expect(
+        recovered.tabId == 2 && recovered.sourceId == "source-2",
+        "The bridge must recover after the source reconnects."
+    )
+    try sendMessage(
+        CommandResult(
+            requestId: recovered.requestId,
+            command: "activate-tab",
+            sourceId: "source-2",
+            ok: true,
+            result: .object(["tabId": .number(2)])
+        ),
+        to: nextHost
+    )
+}
+
 private func testBridgeRoundTrip() throws {
     let socketPath = "/tmp/nostos-swift-test-\(getpid()).sock"
     defer {
@@ -1560,6 +1864,8 @@ do {
     try testGroupFieldsDecodeAndReencode()
     try testSwitchLogWritesAndRotates()
     try testBridgeLogsSwitcherActivations()
+    try testBridgeCoalescesRapidSwitcherActivations()
+    try testBridgeSkipsRedundantAndDropsQueuedActivations()
     try testPreviewStoreRetainsImageUntilReplacement()
     try testFaviconStoreMatchesCurrentPage()
     try testBridgeRoundTrip()

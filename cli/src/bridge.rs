@@ -11,6 +11,7 @@ use crate::protocol::{
     instance_id, parse_message, request_id, CommandResult, HelloResult, Message, ProtocolError,
     Snapshot, PROTOCOL_VERSION,
 };
+use crate::trace;
 use crate::{CliError, Result};
 
 const CONNECT_RETRY_MS: u64 = 50;
@@ -42,6 +43,7 @@ pub struct Bridge {
 
 impl Bridge {
     pub fn connect(path: &Path, timeout: Duration) -> Result<Bridge> {
+        let mut mark = Instant::now();
         let deadline = Instant::now() + timeout;
         let stream = loop {
             match UnixStream::connect(path) {
@@ -86,6 +88,7 @@ impl Bridge {
             "receive": ["tabs-snapshot"],
         }))?;
         bridge.negotiate(timeout)?;
+        trace::phase(&mut mark, "connect+hello");
         Ok(bridge)
     }
 
@@ -125,6 +128,7 @@ impl Bridge {
     }
 
     pub fn wait_for_snapshot(&mut self, timeout: Duration) -> Result<&ConnectedSnapshot> {
+        let mut mark = Instant::now();
         let deadline = Instant::now() + timeout;
         while self.snapshot.is_none() {
             let remaining = deadline.saturating_duration_since(Instant::now());
@@ -141,6 +145,8 @@ impl Bridge {
                 Err(RecvTimeoutError::Disconnected) => return Err(app_disconnected()),
             }
         }
+        trace::phase(&mut mark, "snapshot");
+        trace_snapshot(self.snapshot.as_ref().expect("snapshot was just set"));
         Ok(self.snapshot.as_ref().expect("snapshot was just set"))
     }
 
@@ -186,7 +192,10 @@ impl Bridge {
                 object.insert(key, value);
             }
         }
+        let mut mark = Instant::now();
         self.connection.send(&message)?;
+        trace::phase(&mut mark, "command-send");
+        let result_at;
 
         let deadline = Instant::now() + timeout;
         loop {
@@ -199,15 +208,45 @@ impl Bridge {
             match self.connection.messages.recv_timeout(remaining) {
                 Ok(Incoming::Message(Message::Snapshot { line, parsed })) => {
                     self.snapshot = Some(ConnectedSnapshot { line, parsed });
+                    trace_snapshot(self.snapshot.as_ref().expect("snapshot was just set"));
                 }
                 Ok(Incoming::Message(Message::CommandResult { raw, parsed })) => {
                     if parsed.request_id == request_id {
+                        trace::phase(&mut mark, "command-result");
+                        result_at = wall_millis();
                         let outcome = CommandOutcome { raw, parsed };
+                        if trace::enabled() {
+                            if let Some(timings) =
+                                outcome.raw.get("result").and_then(|value| value.get("timings"))
+                            {
+                                trace::line(&format!("extension timings {timings}"));
+                            }
+                        }
                         // Give the next command in a script a fresh state
                         // to resolve against. Activation is excluded to
                         // keep the switching path fast.
                         if outcome.parsed.ok && command != "activate-tab" {
                             self.wait_for_refresh(&source_id, resolved_revision, refresh_timeout());
+                            trace::phase(&mut mark, "refresh");
+                            if trace::enabled() {
+                                let revision = self
+                                    .snapshot
+                                    .as_ref()
+                                    .map(|snapshot| snapshot.parsed.revision)
+                                    .unwrap_or(0);
+                                let generated = self
+                                    .snapshot
+                                    .as_ref()
+                                    .map(|snapshot| snapshot.parsed.generated_at)
+                                    .unwrap_or(0.0);
+                                let snapshot_at = wall_millis();
+                                trace::line(&format!(
+                                    "refresh revision {resolved_revision} -> {revision}: extension build {:.1}ms, app+transport {:.1}ms, total {:.1}ms",
+                                    generated - result_at,
+                                    snapshot_at - generated,
+                                    snapshot_at - result_at,
+                                ));
+                            }
                         }
                         return Ok(outcome);
                     }
@@ -245,6 +284,7 @@ impl Bridge {
             match self.connection.messages.recv_timeout(remaining) {
                 Ok(Incoming::Message(Message::Snapshot { line, parsed })) => {
                     self.snapshot = Some(ConnectedSnapshot { line, parsed });
+                    trace_snapshot(self.snapshot.as_ref().expect("snapshot was just set"));
                     if self.has_newer_snapshot(source_id, revision) {
                         return;
                     }
@@ -432,6 +472,32 @@ fn chrome_not_connected() -> CliError {
 
 fn app_disconnected() -> CliError {
     CliError::new("The Nostos app closed the connection.")
+}
+
+/// Prints the extension's snapshot-build telemetry when tracing is on, so a
+/// slow refresh can be attributed to Chrome queries, serialization, or the
+/// app and transport that follow.
+fn trace_snapshot(snapshot: &ConnectedSnapshot) {
+    if !trace::enabled() {
+        return;
+    }
+    let Some(timings) = &snapshot.parsed.timings else {
+        return;
+    };
+    trace::line(&format!(
+        "snapshot timings  query={:>5.0}ms serialize={:>5.0}ms total={:>5.0}ms",
+        timings.query.unwrap_or(0.0),
+        timings.serialize.unwrap_or(0.0),
+        timings.total.unwrap_or(0.0),
+    ));
+}
+
+/// Wall-clock milliseconds, to compare against snapshot `generatedAt` values.
+fn wall_millis() -> f64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs_f64() * 1000.0)
+        .unwrap_or(0.0)
 }
 
 fn outcome_unknown(reason: &str) -> CliError {
