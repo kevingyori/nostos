@@ -195,7 +195,7 @@ test("native host negotiates the producer hello and routes results to the origin
       type: "hello-result",
       ok: true,
       version: 1,
-      hubVersion: "4.7.0",
+      hubVersion: "4.8.0",
       limits: { maxLineBytes: 8 * 1024 * 1024, maxInFlightCommands: 64 }
     });
 

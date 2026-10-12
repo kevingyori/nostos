@@ -9,7 +9,7 @@ export const MAX_IN_FLIGHT_COMMANDS = 64;
 // there is no version 0 translation.
 export const PROTOCOL_VERSION = 1;
 export const PROTOCOL_RANGE = { min: PROTOCOL_VERSION, max: PROTOCOL_VERSION };
-export const NOSTOS_VERSION = "4.7.0";
+export const NOSTOS_VERSION = "4.8.0";
 
 export type MessagePriority = "urgent" | "normal";
 

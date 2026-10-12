@@ -1,5 +1,5 @@
 const NATIVE_HOST_NAME = "com.nostos.switcher";
-const EXTENSION_VERSION = chrome.runtime.getManifest?.().version ?? "4.7.0";
+const EXTENSION_VERSION = chrome.runtime.getManifest?.().version ?? "4.8.0";
 const PROTOCOL_VERSION = 1;
 const MAX_IN_FLIGHT_COMMANDS = 64;
 const SNAPSHOT_DELAY_MS = 35;

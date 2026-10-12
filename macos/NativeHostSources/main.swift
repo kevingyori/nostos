@@ -9,7 +9,7 @@ private let protocolVersion = 1
 private let maxInFlightCommands = 64
 private let hostVersion =
     (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String)
-    ?? "4.7.0"
+    ?? "4.8.0"
 private let socketPath = ProcessInfo.processInfo.environment[
     "NOSTOS_SOCKET_PATH"
 ] ?? FileManager.default.homeDirectoryForCurrentUser
