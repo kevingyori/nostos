@@ -3,3 +3,8 @@ dist/
 cli/target/
 macos/.build/
 node_modules/
+cli-go/bin/
+cli-ts/bin/
+cli-ts/.scriptc/
+bench/bin/
+cli-go/snapshot*.json
