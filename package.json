@@ -1,6 +1,6 @@
 {
   "name": "nostos-native-cli",
-  "version": "4.7.0",
+  "version": "4.8.0",
   "private": true,
   "type": "module",
   "engines": {
@@ -8,13 +8,15 @@
   },
   "scripts": {
     "typecheck": "tsc -p tsconfig.json",
-    "build:cli": "cargo build --manifest-path cli/Cargo.toml --release --quiet",
+    "build:cli": "go build -C cli-go -trimpath -ldflags '-s -w' -o bin/nostos .",
+    "build:cli:rust": "cargo build --manifest-path cli/Cargo.toml --release --quiet",
     "build:swift": "sh macos/build-app.sh",
-    "cli": "bun run --silent build:cli && cli/target/release/nostos",
+    "cli": "bun run --silent build:cli && cli-go/bin/nostos",
     "install-host": "bun src/install-native-host.ts",
     "install:app": "sh macos/install-app.sh",
     "swift": "sh macos/run-app.sh",
-    "test:cli": "cargo test --manifest-path cli/Cargo.toml --quiet",
+    "test:cli": "go vet -C cli-go ./... && go test -C cli-go -count=1 ./...",
+    "test:cli:rust": "cargo test --manifest-path cli/Cargo.toml --quiet",
     "test:js": "tsc -p tsconfig.json && bun test --isolate test/protocol.test.ts test/native-host.test.ts test/mainsw.test.mjs test/mainsw-commands.test.mjs test/mainsw-steady-state.test.mjs",
     "test:swift": "sh macos/test.sh",
     "test": "bun run test:js && bun run test:cli && bun run test:swift"

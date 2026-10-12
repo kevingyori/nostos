@@ -151,16 +151,20 @@ capture cost.
 ## Development
 
 Requirements beyond macOS and Chrome: Bun 1.4 or newer, Swift 5.10 or newer
-from the Xcode Command Line Tools, and a Rust toolchain (`cargo`) for the CLI.
+from the Xcode Command Line Tools, and Go 1.27.1 or newer for the CLI.
 
 ```sh
 bun install           # tooling for the native host and tests
-bun run build:cli     # writes cli/target/release/nostos
+bun run build:cli     # writes cli-go/bin/nostos
 bun run build:swift   # writes dist/Nostos.app
 bun run install:app   # builds and copies Nostos.app to /Applications
 bun run swift         # launches dist/Nostos.app, building it first if missing
-bun run test          # JavaScript, Rust, and Swift test suites
+bun run test          # JavaScript, Go, and Swift test suites
 ```
+
+The earlier Rust CLI remains under `cli/` for comparison; build and test it
+with `bun run build:cli:rust` and `bun run test:cli:rust`. `bench/` compares
+the two end to end.
 
 `bun run swift` launches the existing bundle instead of rebuilding, so macOS
 keeps its Accessibility grant. Local builds are ad-hoc signed, so after each
@@ -212,7 +216,7 @@ jq -c 'select(.totalMs > 250)' ~/Library/Logs/Nostos/switcher.log
 
 ### CLI
 
-Nostos ships a `nostos` command line client, the Rust crate under `cli/`. It
+Nostos ships a `nostos` command line client, the Go module under `cli-go/`. It
 talks to the running Nostos app, which serves snapshots from memory and relays
 tab actions through its native host. In development, run the app
 (`bun run swift`) with the development host installed, then:
@@ -224,9 +228,9 @@ bun run cli -- switch 2
 
 `list` prints open tabs grouped by window in sidebar order (pinned first,
 groups contiguous, as in Chrome's tab strip), one per line, with `*` on the
-active tab and a number that the tab commands accept. Lines annotate group
-membership and tab state, for example `  2  [Work] Docs (docs.google.com)
-[pinned]`. `list --mru` switches to most-recently-used order; `switch --mru`
+active tab and a number that the tab commands accept. Columns show the
+number, title, host, and tab state with group membership, for example
+`2  Docs  docs.google.com   pinned [Work, blue, collapsed=false]`. `list --mru` switches to most-recently-used order; `switch --mru`
 interprets its list numbers the same way. `switch` activates the tab without
 raising Chrome, so scripts can change the active tab without interrupting
 what you are doing; pass `--focus` to bring Chrome forward. `list --json`

@@ -1,7 +1,7 @@
 # Nostos wire protocol
 
 Status: implementation contract for phases 0 and 1 of `agent-plan.md`. All four
-implementations (Swift app, Swift host, Node dev host, Rust CLI), the extension,
+implementations (Swift app, Swift host, Node dev host, Go CLI), the extension,
 and the tests follow this document.
 
 ## Transports
